@@ -2203,6 +2203,34 @@ funcion o invocable a `RunnableLambda`. Pasar de `AIMessage` a `str` o a `dict` 
 **7. El pipe no da paralelismo.** `a | b` siempre es secuencial; lo concurrente es la rama de un `RunnableParallel`, que
 ademas **si** recibe entrada: la misma para todas.
 
+**8. Una cadena LCEL no tiene `.run()`.** Ese metodo era de las cadenas viejas (`LLMChain`). Un `Runnable` se ejecuta con
+`invoke`, `batch`, `stream` o sus versiones async. Corrido con `langchain-core` 1.9.1:
+
+```python
+from langchain_core.runnables import RunnableLambda
+from modelo import obtener_modelo   # el helper de ejemplos/
+
+def armar(d):
+    return f"Describi {d['tema']} en tono {d['tono']}."
+
+cadena = RunnableLambda(armar) | obtener_modelo(respuestas_fake=["ok"])
+entrada = {"tema": "el mate", "tono": "formal"}
+# cadena.run(entrada)  -> AttributeError: 'RunnableSequence' object has no attribute 'run'
+print(cadena.invoke(entrada).content)                                         # ok
+print((armar | obtener_modelo(respuestas_fake=["ok"])).invoke(entrada).content)   # ok: la funcion se convierte sola
+```
+
+**9. Las trazas no vienen encendidas.** La integracion con LangSmith no pide cambiar el codigo de la cadena, pero hay que
+activarla con `LANGSMITH_TRACING=true` y `LANGSMITH_API_KEY`
+([doc](https://docs.langchain.com/langsmith/trace-with-langchain)). Sin esas variables no se registra nada (se comprobo:
+`langsmith.utils.tracing_is_enabled()` da `False`). Al activarlas, entradas y salidas viajan a un servicio externo: cuidado
+con datos sensibles.
+
+**10. "LCEL es mas eficiente que LangGraph" habla de esfuerzo de desarrollo, no de velocidad.** Para un flujo fijo LCEL se
+escribe y se lee mas rapido. En ejecucion, lo que suele dominar es la espera al modelo, igual en los dos, y ambos permiten
+ramas en paralelo. Se elige por la forma del flujo (ciclos, estado, pausas), no por rendimiento (criterio propio; sin
+medicion comparativa).
+
 ### Autoevaluacion
 
 1. Que tipo devuelve cada paso en `ChatPromptTemplate | modelo | StrOutputParser` si invocas con `{"tema": "gatos"}`?
