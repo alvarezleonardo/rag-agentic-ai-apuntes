@@ -3422,10 +3422,451 @@ parser queda para modelos sin soporte o para formatos no JSON (XML, listas), cri
    tabla se pide JSON o CSV y se construye en el codigo (`pd.DataFrame(...)`, `pd.read_csv`).
    </details>
 
+## M2 · Cadenas, memoria y agentes
+
+Tres ideas que se suelen presentar juntas y que en LangChain v1 cambiaron de forma: encadenar pasos conservando lo que
+produce cada uno, darle memoria a una conversacion y dejar que el modelo decida que hacer con herramientas. Lo ya escrito
+no se repite: `|`, `RunnablePassthrough.assign` y `LLMChain` frente a LCEL en
+[M1 · L5](#m1--l5--metodo-de-encadenamiento-lcel), la tabla LCEL vs LangGraph en
+[LCEL vs LangGraph](#lcel-vs-langgraph), la memoria de corto plazo con `checkpointer` y `thread_id` en
+[Dialog flow](#dialog-flow-contexto-de-la-conversacion-y-preguntas-aclaratorias), prompt chaining en
+[Chain-of-thought no es "chain"](#chain-of-thought-no-es-chain-de-langchain) y el ciclo de una tool (`tool_calls` ->
+`ToolMessage`) en [Tipos de mensaje](#tipos-de-mensaje). Aca se suma lo que falta: conservar las salidas intermedias, la
+memoria en sus tres generaciones, cadena frente a agente y el agente de datos con su riesgo de seguridad.
+Fuentes oficiales (contenido leido el 16/12/2026):
+[agents](https://docs.langchain.com/oss/python/langchain/agents),
+[short-term memory](https://docs.langchain.com/oss/python/langchain/short-term-memory),
+[middleware incluido](https://docs.langchain.com/oss/python/langchain/middleware/built-in),
+[guia de migracion a v1](https://docs.langchain.com/oss/python/migrate/langchain-v1),
+referencia de [`RunnableWithMessageHistory`](https://reference.langchain.com/python/langchain-core/runnables/history/RunnableWithMessageHistory),
+[`trim_messages`](https://reference.langchain.com/python/langchain-core/messages/utils/trim_messages),
+[`create_pandas_dataframe_agent`](https://reference.langchain.com/python/langchain-experimental/agents/agent_toolkits/pandas/base/create_pandas_dataframe_agent),
+el [anuncio del cierre de `langchain-experimental`](https://github.com/langchain-ai/langchain-experimental/issues/87),
+su [repo](https://github.com/langchain-ai/langchain-experimental) y su [pagina en PyPI](https://pypi.org/project/langchain-experimental/),
+[`DataFrame` de pandas](https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.html) y el codigo instalado en `.venv`
+(langchain 1.5.2, langchain-core 1.9.1, langgraph 1.2.25, langchain-classic 1.1.0). Todo el codigo de abajo se corrio tal
+cual esta escrito; el conjunto ejecutable esta en [ejemplo 17](ejemplos/17_cadenas_memoria_agentes.py) (`MODEL=fake`, sin
+red). El bloque de pandas se corrio instalando `langchain-experimental` y `pandas` **fuera de `.venv`**, en un directorio
+temporal (`uv pip install --target`) usado por `PYTHONPATH`; ese directorio trae `langchain-core` 1.9.5, que tapo al 1.9.1
+solo en esa corrida. Lo que no se pudo confirmar va marcado "(sin verificar)".
+
+### Resumen de la leccion
+
+- **Cadena secuencial = cada salida alimenta al paso siguiente.** Con `|` puro solo sobrevive la ultima salida; para
+  conservar las intermedias (`meal`, `recipe`, `time`) se encadena `RunnablePassthrough.assign`, el equivalente de
+  `SequentialChain` con `output_key`.
+- **`SimpleSequentialChain` solo devuelve la ultima salida** (una variable de entrada, una de salida); `SequentialChain`
+  permite varias y devuelve las que se pidan en `output_variables`.
+- **El modelo no tiene memoria propia.** Cada llamada es independiente: la app lee el historial antes de llamar y escribe el
+  resultado despues, y el historial reenviado consume ventana y tokens.
+- **La memoria tiene tres generaciones:** clases `Conversation*Memory` (`langchain-classic`), `RunnableWithMessageHistory` +
+  `ChatMessageHistory` (LCEL) y hoy `checkpointer` + `thread_id` en `create_agent`. Las dos primeras estan deprecadas en
+  los paquetes instalados.
+- **`ChatMessageHistory` solo almacena mensajes.** No los agrega al prompt: eso lo hace el codigo (un `MessagesPlaceholder`) o
+  el agente.
+- **Un agente deja que el modelo decida** que tool llamar, con que argumentos y cuantas veces, en un bucle; una cadena
+  tiene el recorrido fijado por quien programa.
+- **Un agente de datos que "genera codigo Python" ejecuta codigo arbitrario.** `create_pandas_dataframe_agent` exige
+  `allow_dangerous_code=True` y vive en `langchain-experimental`, repo archivado. La alternativa propia (criterio propio):
+  tools de solo lectura con operaciones y columnas en lista blanca.
+- **El bucle del agente se acota** con `recursion_limit` y con middleware (`ModelCallLimitMiddleware`,
+  `ToolCallLimitMiddleware`).
+
+### Cadena secuencial de tres pasos y salidas intermedias
+
+El ejemplo clasico: ubicacion -> plato tipico -> receta -> tiempo de coccion. Cada paso usa la salida del anterior, y al
+final interesan las **cuatro** variables, no solo la ultima. En el material anterior a la v1 se escribia con `LLMChain`
+(un `output_key` por paso) y `SequentialChain`. Corrido con el modelo de texto falso:
+
+```python
+from langchain_classic.chains import LLMChain, SequentialChain
+from langchain_core.language_models.fake import FakeListLLM
+from langchain_core.prompts import PromptTemplate
+
+llm = FakeListLLM(responses=["Pizza napolitana", "Masa, salsa de tomate y mozzarella.", "12 minutos"])
+c1 = LLMChain(llm=llm, prompt=PromptTemplate.from_template("Plato tipico de {location}"), output_key="meal")
+c2 = LLMChain(llm=llm, prompt=PromptTemplate.from_template("Receta de {meal}"), output_key="recipe")
+c3 = LLMChain(llm=llm, prompt=PromptTemplate.from_template("Minutos de coccion segun: {recipe}"), output_key="time")
+todo = SequentialChain(chains=[c1, c2, c3], input_variables=["location"], output_variables=["meal", "recipe", "time"])
+print(todo.invoke({"location": "Napoles"}))
+```
+
+Salida: `{'location': 'Napoles', 'meal': 'Pizza napolitana', 'recipe': 'Masa, salsa de tomate y mozzarella.', 'time': '12 minutos'}`.
+`import langchain.chains` no existe en v1; el import funciona desde `langchain_classic.chains`. El aviso real que emite es
+sobre `LLMChain` (deprecada desde 0.1.17, se elimina en 2.0.0; recomienda `RunnableSequence`, es decir `prompt | llm`);
+`SequentialChain` y `SimpleSequentialChain` no emiten aviso propio en 1.1.0 (comprobado), aunque viven en el mismo paquete
+de legado. En LCEL el equivalente es una cadena de `RunnablePassthrough.assign`; la diferencia con el `|` simple se ve al
+final:
+
+```python
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableParallel, RunnablePassthrough
+from modelo import obtener_modelo
+
+
+def paso(plantilla, respuesta):
+    return ChatPromptTemplate.from_template(plantilla) | obtener_modelo(respuestas_fake=[respuesta]) | StrOutputParser()
+
+
+meal = paso("Plato tipico de {location}", "Pizza napolitana")
+recipe = paso("Receta de {meal}", "Masa, salsa de tomate y mozzarella.")
+time = paso("Minutos de coccion segun: {recipe}", "12 minutos")
+
+# Solo `|`: cada salida reemplaza a la entrada y al final queda unicamente la ultima
+simple = RunnableParallel(meal=meal) | RunnableParallel(recipe=recipe) | time
+print(simple.invoke({"location": "Napoles"}))
+
+# assign: cada paso conserva lo anterior y suma su clave
+con_assign = (RunnablePassthrough.assign(meal=meal)
+              | RunnablePassthrough.assign(recipe=recipe)
+              | RunnablePassthrough.assign(time=time))
+print(con_assign.invoke({"location": "Napoles"}))
+```
+
+Salida: `12 minutos` con `|` simple, y el diccionario con las cuatro claves con `assign`. Por que: en `a | b` la salida de `a`
+**reemplaza** a la entrada de `b`; `assign` devuelve la entrada original **mas** la clave nueva (`RunnableAssign`, ver
+[RunnablePassthrough, assign e itemgetter](#runnablepassthrough-assign-e-itemgetter)). Por eso al tercer paso le llega la
+receta: el prompt renderizado que vio el modelo fue `Segun esta receta, ...` seguido del texto de la receta (se comprobo
+con un paso espia en el [ejemplo 17](ejemplos/17_cadenas_memoria_agentes.py), parte A).
+
+| | `SimpleSequentialChain` | `SequentialChain` | LCEL con `assign` |
+|---|---|---|---|
+| Entradas | Una | Varias (`input_variables`) | Un dict con las que haga falta |
+| Que recibe cada paso | Solo la salida anterior | Cualquier variable ya producida | Todo el dict acumulado |
+| Que devuelve | `{'input', 'output'}` (solo la ultima) | Las variables de `output_variables` mas la entrada | Entrada + una clave por paso |
+| Estado | legado (`langchain-classic`) | legado (`langchain-classic`) | vigente (`langchain-core`) |
+
+Un detalle de `|`: `{"a": x} | {"b": y}` entre dos dict **no** es una cadena sino la union de diccionarios de Python
+(se ve en el [ejemplo 13](ejemplos/13_lcel_y_langgraph.py)); para encadenar con dicts hay que usar `RunnableParallel`.
+
+### Memoria: tres generaciones
+
+Un LLM no recuerda nada entre llamadas. Lo que parece memoria es **la app reenviando el historial** en cada llamada
+([Dialog flow](#dialog-flow-contexto-de-la-conversacion-y-preguntas-aclaratorias)). El patron es siempre el mismo: **leer**
+el historial antes de ejecutar la cadena y **escribir** el intercambio nuevo despues. A mano, con la clase de historial:
+
+```python
+from langchain_core.chat_history import InMemoryChatMessageHistory
+from langchain_core.messages import AIMessage, HumanMessage
+
+historia = InMemoryChatMessageHistory()
+historia.add_messages([HumanMessage("Me llamo Ana."), AIMessage("Hola Ana.")])
+print(historia.messages)
+
+from langchain_community.chat_message_histories import ChatMessageHistory
+print(ChatMessageHistory is InMemoryChatMessageHistory)
+```
+
+`ChatMessageHistory` es, en `langchain-community` 0.4.2, la **misma clase** que `InMemoryChatMessageHistory` de
+`langchain-core` (`is` da `True`), y solo hace `add_messages` / `.messages`: **almacena, no inyecta**. Quien la lee y la
+pone en el prompt es el codigo:
+
+```python
+from langchain_core.chat_history import InMemoryChatMessageHistory
+from langchain_core.messages import HumanMessage
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from modelo import obtener_modelo
+
+historia = InMemoryChatMessageHistory()
+prompt = ChatPromptTemplate.from_messages([
+    ("system", "Eres un asistente breve."),
+    MessagesPlaceholder("historial"),
+    ("human", "{pregunta}"),
+])
+llm = obtener_modelo(respuestas_fake=["Hola Ana.", "Te llamas Ana."])
+
+
+def turno(pregunta):
+    mensajes = prompt.invoke({"historial": historia.messages, "pregunta": pregunta}).to_messages()   # leer
+    respuesta = llm.invoke(mensajes)
+    historia.add_messages([HumanMessage(pregunta), respuesta])                                        # escribir
+    return len(mensajes)
+
+
+print(turno("Me llamo Ana."), turno("Como me llamo?"))   # mensajes que recibio el modelo en cada turno
+```
+
+Imprime `2 4`: el modelo recibio 2 mensajes en el turno 1 (system + human) y 4 en el turno 2 (system, human, ai y el human
+nuevo). Con el modelo falso no se "usa" ese contexto; el ejemplo 17 (parte B1) imprime los mensajes completos para verlo.
+
+| Generacion | Como se usa | Estado en los paquetes instalados |
+|---|---|---|
+| 1. Clases de memoria (`ConversationBufferMemory`, ...) | Objeto `memory` dentro de `LLMChain`/`ConversationChain` | Solo en `langchain_classic.memory`; `ConversationBufferMemory` emite deprecacion desde 0.3.1 ("Use `langchain.agents.create_agent` instead"); `langchain.memory` no existe en v1 |
+| 2. `RunnableWithMessageHistory` + historial | Envuelve una cadena LCEL; un `session_id` elige el historial | **Deprecada** desde `langchain-core` 1.3.3, aviso en la construccion: "Use LangGraph's built-in persistence instead" |
+| 3. `checkpointer` + `thread_id` | `create_agent(..., checkpointer=...)` y `{"configurable": {"thread_id": ...}}` | Recomendada: la doc de [short-term memory](https://docs.langchain.com/oss/python/langchain/short-term-memory) |
+
+La generacion 2 funciona, pero avisa (se comprobo, y que `InMemoryChatMessageHistory` y `BaseChatMessageHistory` tambien
+estan deprecadas desde `langchain-core` 1.6.4):
+
+```python
+import warnings
+from langchain_core.chat_history import InMemoryChatMessageHistory
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.runnables.history import RunnableWithMessageHistory
+from modelo import obtener_modelo
+
+prompt = ChatPromptTemplate.from_messages([MessagesPlaceholder("historial"), ("human", "{pregunta}")])
+cadena = prompt | obtener_modelo(respuestas_fake=["Hola Ana.", "Te llamas Ana."])
+almacen = {}
+
+
+def historia_de(session_id):
+    return almacen.setdefault(session_id, InMemoryChatMessageHistory())
+
+
+with warnings.catch_warnings(record=True) as avisos:
+    warnings.simplefilter("always")
+    con_memoria = RunnableWithMessageHistory(cadena, historia_de, input_messages_key="pregunta",
+                                             history_messages_key="historial")
+    cfg = {"configurable": {"session_id": "ana"}}
+    con_memoria.invoke({"pregunta": "Me llamo Ana."}, cfg)
+    con_memoria.invoke({"pregunta": "Como me llamo?"}, cfg)
+print(len(almacen["ana"].messages))
+for a in sorted({str(w.message)[:80] for w in avisos}):
+    print(a)
+```
+
+Salida: `4` y los avisos de `RunnableWithMessageHistory` e `InMemoryChatMessageHistory`. La pagina de referencia de la clase
+(leida el 16/12/2026) **no** la marca como deprecada y no menciona LangGraph; la deprecacion se ve en el codigo instalado,
+asi que la fuente mas confiable es la ejecucion (lo que diga la pagina web puede estar atrasado). La generacion 3, con dos
+`thread_id` que aislan las conversaciones, esta en el [ejemplo 17](ejemplos/17_cadenas_memoria_agentes.py) (parte B2): el
+hilo `ana` termina con 4 mensajes y el hilo `beto` con 2, sin mezclarse. `InMemorySaver` se pierde al cerrar el proceso; en
+produccion se usa un checkpointer persistente.
+
+**El historial cuesta.** Cada turno reenvia todo lo anterior: mas tokens (costo y latencia) hasta chocar con la ventana. La
+doc de short-term memory ofrece dos salidas: recortar con un middleware `@before_model` (su ejemplo se llama
+`trim_messages`; el `trim_messages` de `langchain-core` es otra cosa, una funcion que recorta una lista de mensajes) o
+resumir lo viejo con `SummarizationMiddleware`:
+
+```python
+from langchain.agents import create_agent
+from langchain.agents.middleware import SummarizationMiddleware
+from langchain_core.messages import AIMessage, HumanMessage, trim_messages
+from modelo import obtener_modelo
+
+mensajes = [HumanMessage("a"), AIMessage("b"), HumanMessage("c"), AIMessage("d"), HumanMessage("e")]
+# token_counter=len cuenta mensajes en vez de tokens; "last" conserva los mas recientes
+print([m.content for m in trim_messages(mensajes, max_tokens=3, token_counter=len, strategy="last", start_on="human")])
+
+resumidor = SummarizationMiddleware(model=obtener_modelo(respuestas_fake=["Resumen."]), trigger=("messages", 6), keep=("messages", 2))
+agente = create_agent(obtener_modelo(respuestas_fake=["ok"]), tools=[], middleware=[resumidor])
+print(type(agente).__name__)
+```
+
+Salida: `['c', 'd', 'e']` y `CompiledStateGraph`. `token_counter=len` cuenta mensajes en vez de tokens; `start_on="human"`
+evita que el historial recortado empiece en medio de un intercambio. Recortar pierde informacion; resumir la comprime pero
+cuesta una llamada extra al modelo (criterio propio: recortar para conversaciones cortas y resumir cuando el contexto
+viejo importa).
+
+### Agentes: el modelo decide que hacer
+
+La doc define un agente como "a model calling tools in a loop until a given task is complete"
+([agents](https://docs.langchain.com/oss/python/langchain/agents)): en cada vuelta el modelo decide si responde o pide una
+tool, el codigo la ejecuta, el resultado vuelve al modelo y se repite. El ciclo de cada vuelta es el de
+[Tipos de mensaje](#tipos-de-mensaje); `create_agent` lo automatiza (ejemplo [05](ejemplos/05_tools_agent.py)).
+**En v1 el agente se crea con `create_agent`**. `initialize_agent` y `AgentExecutor` (de `langchain-classic`) siguen
+importando, pero `AgentExecutor` se documenta "Deprecated" y `initialize_agent` emite el aviso "Use
+`langchain.agents.create_agent` for new applications". Un agente puede ciclar sin fin; segun la doc, sin otro limite se
+detiene solo en su `recursion_limit`, que `create_agent` fija en 9.999 pasos, y para produccion aconseja bajarlo y/o
+acotar las llamadas con `ModelCallLimitMiddleware`:
+
+```python
+from langchain.agents import create_agent
+from langchain.agents.middleware import ModelCallLimitMiddleware
+from langchain_core.messages import AIMessage
+from langchain_core.tools import tool
+from modelo import obtener_modelo
+
+
+@tool
+def eco(texto: str) -> str:
+    """Devuelve el mismo texto."""
+    return texto
+
+
+# Un modelo que nunca deja de pedir la tool (ids distintos, como en un modelo real)
+pedidos = [AIMessage("", tool_calls=[{"name": "eco", "args": {"texto": "a"}, "id": f"c{i}"}]) for i in range(30)]
+agente = create_agent(obtener_modelo(respuestas_fake=pedidos), tools=[eco])
+try:
+    agente.invoke({"messages": [("user", "hola")]}, {"recursion_limit": 6})
+except Exception as e:
+    print(type(e).__name__)
+
+limitado = create_agent(obtener_modelo(respuestas_fake=pedidos), tools=[eco],
+                        middleware=[ModelCallLimitMiddleware(run_limit=3)])
+r = limitado.invoke({"messages": [("user", "hola")]})
+print(len(r["messages"]), "|", r["messages"][-1].content)
+```
+
+Salida: `GraphRecursionError` y `8 | Model call limits exceeded: run limit (3/3)`. Con `exit_behavior` por defecto
+(`'end'` segun la doc de middleware) el agente termina con un mensaje en vez de lanzar error; `'error'` lanza
+`ModelCallLimitExceededError`. `ToolCallLimitMiddleware` cuenta llamadas a tools (global o por tool) y su `exit_behavior`
+por defecto es `'continue'`: bloquea la llamada de sobra pero **el bucle sigue**; con un modelo que insiste, solo
+`'end'`/`'error'` o el `recursion_limit` lo cortan (se comprobo). Nota de la corrida: un modelo falso que repite el **mismo**
+`id` de tool call rompe el enrutado con `KeyError: 'model'`; los ids deben ser distintos, como en un modelo real.
+
+### Cadena vs agente: cuando usar cada uno
+
+| | Cadena (LCEL / prompt chaining) | Agente (`create_agent`) |
+|---|---|---|
+| Quien decide los pasos | El programador, de antemano | El modelo, en cada vuelta |
+| Llamadas al modelo | Fijas y conocidas | Variables (1 a N) |
+| Costo y latencia | Predecibles | Dependen de lo que decida; hay que ponerle tope |
+| Herramientas | Se llaman desde el codigo, siempre | El modelo elige cuales y con que argumentos |
+| Depuracion | Cada paso se puede probar aislado | Hay que revisar la secuencia de mensajes |
+| Riesgo principal | Rigidez ante entradas inesperadas | Acciones no previstas, bucles, mal uso de tools |
+| Usar cuando | El flujo es conocido: extraer -> resumir -> traducir, RAG simple | El camino depende de resultados intermedios: preguntas abiertas sobre datos, investigacion |
+
+Regla (criterio propio): si se puede dibujar el recorrido sin saber la respuesta, es una cadena; si el recorrido depende
+de lo que el modelo vaya encontrando, un agente, con limites. Muchas apps mezclan ambos: una cadena fija que en un paso
+llama a un agente, o un grafo ([LCEL vs LangGraph](#lcel-vs-langgraph)).
+
+### Agente de datos: pandas, codigo generado y su riesgo
+
+El agente clasico "pregunta sobre una tabla" es `create_pandas_dataframe_agent`. **No vive en `langchain` ni en
+`langchain-community`: esta en `langchain-experimental`** (`from langchain_experimental.agents import
+create_pandas_dataframe_agent`; en `.venv` no esta instalado y pandas tampoco). El modelo recibe una tool
+`python_repl_ast`, escribe codigo Python contra el `DataFrame` y el agente lo **ejecuta en tu proceso**. El aviso de
+seguridad del docstring (version 0.4.2, texto citado del codigo instalado porque la pagina de referencia dio 503 al leerla):
+
+> "This agent relies on access to a python repl tool which can execute arbitrary code. This can be dangerous and requires a
+> specially sandboxed environment to be safely used. [...] You must opt-in to use this functionality by setting
+> allow_dangerous_code=True."
+
+Corrido en el directorio temporal descrito arriba:
+
+```python
+import pandas as pd
+from langchain_core.messages import AIMessage
+from langchain_experimental.agents import create_pandas_dataframe_agent
+from modelo import obtener_modelo
+
+df = pd.DataFrame({"ciudad": ["Rosario", "Cordoba", "Salta"], "ventas": [120, 90, 40]})
+guion = [AIMessage("", tool_calls=[{"name": "python_repl_ast", "args": {"query": "df['ventas'].sum()"}, "id": "c1"}]),
+         AIMessage("La suma es 250.")]
+try:
+    create_pandas_dataframe_agent(obtener_modelo(respuestas_fake=guion), df, agent_type="tool-calling")
+except ValueError as e:
+    print("sin opt-in:", str(e)[:75])
+
+agente = create_pandas_dataframe_agent(obtener_modelo(respuestas_fake=guion), df, agent_type="tool-calling",
+                                       allow_dangerous_code=True, return_intermediate_steps=True)
+r = agente.invoke({"input": "Cuanto suman las ventas?"})
+accion, resultado = r["intermediate_steps"][0]
+print(accion.tool, accion.tool_input, "->", resultado, "|", r["output"])
+
+# Lo que ejecuta no esta limitado a pandas: cualquier codigo que escriba el modelo
+guion = [AIMessage("", tool_calls=[{"name": "python_repl_ast", "args": {"query": "__import__('os').getcwd()"}, "id": "c2"}]),
+         AIMessage("listo")]
+agente = create_pandas_dataframe_agent(obtener_modelo(respuestas_fake=guion), df, agent_type="tool-calling",
+                                       allow_dangerous_code=True, return_intermediate_steps=True)
+print(agente.invoke({"input": "x"})["intermediate_steps"][0][1] == __import__("os").getcwd())
+```
+
+Salida: `sin opt-in: This agent relies on access to a python repl tool which can execute arbitra`, luego
+`python_repl_ast {'query': "df['ventas'].sum()"} -> 250 | La suma es 250.` y `True`: sin `allow_dangerous_code=True` el
+constructor lanza `ValueError`, y con el, el modelo puede hacer cualquier cosa que haga Python, no solo pandas (aca leyo el
+directorio de trabajo; podria leer variables de entorno, archivos o la red). El riesgo no exige un atacante en el chat:
+tambien entra por el contenido de la tabla (una celda con texto que el modelo trate como instruccion), la llamada se hace
+con los permisos del proceso y el codigo es no determinista (criterio propio).
+
+**Estado del proyecto.** El repo `langchain-ai/langchain-experimental` figura **archivado y de solo lectura**: la pagina de
+GitHub lo muestra archivado el 26/05/2026, el anuncio #87 ("sunset") se abrio el 22/05/2026 y se aplica "immediately", y la
+pagina de PyPI dice que se archivo el 24/06/2026 (las dos fechas no coinciden; sin verificar cual es la correcta). PyPI
+muestra la 0.4.2 del 22/05/2026 como ultima, y el paquete emite un `DeprecationWarning` al importarse. Para ejecutar Python
+generado, el anuncio senala "Interpreters and Sandboxes" como alternativa. Criterio propio: para datos propios, tools
+acotadas; si de verdad hace falta codigo libre, solo dentro de un sandbox.
+
+**La alternativa del ejemplo 17 (parte C):** una tool `consultar_ventas(operacion, columna, filtro_columna, filtro_valor)`
+sobre una tabla de listas y dicts, de solo lectura, con operaciones (`suma`, `promedio`, `maximo`, `minimo`, `cantidad`) y
+columnas en lista blanca. El modelo no escribe codigo: elige parametros. Lo que hace correcto el ejemplo con un modelo real:
+el docstring de la tool describe las columnas y las operaciones (es lo que ve el modelo), el `system_prompt` dice que use
+solo la tool y que corrija si ve `ERROR`, y un pedido fuera de la lista blanca (`operacion="ejecutar"`) vuelve como un
+`ToolMessage` con el error y las opciones validas, lo que le permite corregirse en la vuelta siguiente. Con `MODEL=fake` el
+guion ya trae esa correccion: se ve la mecanica, no la calidad del modelo.
+
+### Material viejo -> hoy
+
+| Material anterior a v1 | Hoy | Nota verificada |
+|---|---|---|
+| `LLMChain(llm, prompt, output_key=...)` | `prompt \| llm \| StrOutputParser()` | `LLMChain` deprecada desde 0.1.17; solo en `langchain_classic` |
+| `SequentialChain(chains, output_variables)` | `RunnablePassthrough.assign(...)` encadenado | Conserva las salidas intermedias |
+| `SimpleSequentialChain` | `a \| b \| c` (o `RunnableParallel` si hay dicts) | Solo queda la ultima salida |
+| `ConversationBufferMemory` y similares | `checkpointer` + `thread_id`; recorte o resumen por middleware | `langchain.memory` no existe en v1; la clase emite deprecacion |
+| `ChatMessageHistory` + `RunnableWithMessageHistory` | `create_agent(..., checkpointer=InMemorySaver())` | Aviso: "Use LangGraph's built-in persistence instead" |
+| `initialize_agent` / `AgentExecutor` | `create_agent` | Guia de migracion: `create_react_agent` -> `create_agent` |
+| `create_pandas_dataframe_agent` | Tools acotadas de solo lectura; sandbox si hace falta codigo | Paquete archivado, `allow_dangerous_code=True` obligatorio |
+
+### Confusiones frecuentes
+
+| Idea comun | Version precisa |
+|---|---|
+| "`SequentialChain` es lo mismo que `a \| b \| c`" | El pipe no conserva las salidas intermedias; el equivalente es `RunnablePassthrough.assign` |
+| "`SimpleSequentialChain` devuelve todas las salidas" | Una entrada, una salida: solo la ultima |
+| "`ChatMessageHistory` hace que el modelo recuerde" | Solo guarda mensajes; hay que leerlos y ponerlos en el prompt, o usar un agente con checkpointer |
+| "El modelo tiene memoria de la conversacion" | Cada llamada es independiente; la app reenvia el historial y eso consume tokens |
+| "`RunnableWithMessageHistory` es la forma actual" | Emite aviso de deprecacion en `langchain-core` 1.9.1; la forma actual es checkpointer + `thread_id` |
+| "Dos `thread_id` comparten memoria" | Cada hilo tiene su historial; el estado se separa por `thread_id` |
+| "Un agente es una cadena mas larga" | En la cadena el programador fija el recorrido; en el agente decide el modelo, con numero de vueltas variable |
+| "`allow_dangerous_code=True` es solo un formalismo" | Habilita la ejecucion de codigo que escribe el modelo, con los permisos del proceso |
+| "El agente de pandas viene con LangChain" | Esta en `langchain-experimental`, archivado, y requiere instalar pandas |
+| "Poner un tope de llamadas basta" | Acota costo y bucles, pero no impide que una llamada permitida haga dano; hay que acotar tambien lo que cada tool puede hacer |
+| "`from langchain.chains import ...` / `from langchain.memory import ...`" | No existen en v1 (`ModuleNotFoundError`); los viejos estan en `langchain_classic` |
+
+### Autoevaluacion
+
+1. Una cadena de tres pasos usa `|` y al final necesitas el plato, la receta y el tiempo. Que cambias?
+   <details><summary>Respuesta</summary>
+
+   Con `|` solo llega la ultima salida. Se encadena `RunnablePassthrough.assign(meal=...) | RunnablePassthrough.assign(recipe=...)
+   | RunnablePassthrough.assign(time=...)`: cada paso conserva lo anterior y suma su clave, como `output_key` en
+   `SequentialChain`.
+   </details>
+
+2. Que hace `ChatMessageHistory` y que no hace?
+   <details><summary>Respuesta</summary>
+
+   Guarda mensajes (`add_messages`, `.messages`); es la misma clase que `InMemoryChatMessageHistory`. No los incorpora al
+   prompt ni hace que el modelo recuerde: el codigo los lee antes de llamar (por ejemplo con un `MessagesPlaceholder`) y
+   escribe el intercambio despues.
+   </details>
+
+3. Un tutorial usa `RunnableWithMessageHistory` con `session_id`. Que haces en codigo nuevo y por que?
+   <details><summary>Respuesta</summary>
+
+   Usar `create_agent` con `checkpointer` y un `thread_id` por conversacion. En `langchain-core` 1.9.1 la clase avisa que
+   esta deprecada ("Use LangGraph's built-in persistence instead") y el historial en memoria que usa tambien.
+   </details>
+
+4. La conversacion ya tiene 80 mensajes y el costo sube. Que opciones hay y que compromiso tiene cada una?
+   <details><summary>Respuesta</summary>
+
+   Recortar (un middleware `before_model` o la funcion `trim_messages`): barato pero pierde lo viejo. Resumir con
+   `SummarizationMiddleware`: conserva la esencia pero cuesta una llamada extra al modelo y puede omitir detalles.
+   </details>
+
+5. Que diferencia hay entre una cadena y un agente, y como evitas que un agente cicle sin fin?
+   <details><summary>Respuesta</summary>
+
+   En la cadena el programador fija los pasos; en el agente el modelo decide que tool llamar y cuantas veces. El bucle se
+   acota bajando `recursion_limit` en la config de `invoke` y/o con `ModelCallLimitMiddleware` (o `ToolCallLimitMiddleware`
+   con `exit_behavior="end"`/`"error"`).
+   </details>
+
+6. Por que `create_pandas_dataframe_agent` exige `allow_dangerous_code=True` y que alternativa propones?
+   <details><summary>Respuesta</summary>
+
+   Porque el modelo escribe codigo Python y el agente lo ejecuta en el proceso: ejecucion arbitraria, con los permisos de la
+   app y expuesta a instrucciones escondidas en los datos. Ademas vive en `langchain-experimental`, archivado. Alternativa:
+   tools de solo lectura con operaciones y columnas en lista blanca (ejemplo 17, parte C), con el error devuelto al modelo
+   para que corrija, o un sandbox si hace falta codigo libre.
+   </details>
+
 ## Ejemplos de codigo
 
 En [`ejemplos/`](ejemplos/README.md): plantillas de prompts, few-shot, LCEL, JSON, agente con tools, RAG minimo (11), CoT y self-consistency (12), LCEL en detalle y LangGraph (13),
-aplicaciones de LangChain y CoT vs prompt chaining (14), resumen map-reduce y extraccion verificada (15), mensajes, selectores de ejemplos y parsers (16) y app Flask. La practica del M1 esta en [`labs/m1-prompt-templates/`](labs/m1-prompt-templates/README.md). Correr desde la raiz del repo con `MODEL=fake .venv/bin/python 01-develop-genai-apps-get-started/ejemplos/01_prompt_template.py`.
+aplicaciones de LangChain y CoT vs prompt chaining (14), resumen map-reduce y extraccion verificada (15), mensajes, selectores de ejemplos y parsers (16), cadenas con salidas intermedias, memoria y agente de datos seguro (17) y app Flask. La practica del M1 esta en [`labs/m1-prompt-templates/`](labs/m1-prompt-templates/README.md). Correr desde la raiz del repo con `MODEL=fake .venv/bin/python 01-develop-genai-apps-get-started/ejemplos/01_prompt_template.py`.
 
 ## Apuntes propios
 

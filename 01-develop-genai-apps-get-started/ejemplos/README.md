@@ -30,6 +30,7 @@ cp .env.example .env     # y editar MODEL segun el proveedor
 | `14_aplicaciones_langchain.py` | Cuatro aplicaciones tipicas (resumen, extraccion con `JsonOutputParser` + Pydantic, QA con regla "No se", generacion de email), cada una `prompt \| llm \| parser`; y chain-of-thought (1 llamada) vs prompt chaining (2 llamadas encadenadas) | Si (o `MODEL=fake`) |
 | `15_resumen_map_reduce.py` | Resumen de un texto largo: un solo prompt vs map-reduce con `.batch`; extraccion de cifras a un esquema Pydantic y verificacion en codigo de que cada cifra este en el texto | Si (o `MODEL=fake`) |
 | `16_mensajes_selectores_parsers.py` | Mensajes y parsers sin red: modelo de texto vs chat model, ciclo completo de tool (`AIMessage` con `tool_calls` -> ejecucion en codigo -> `ToolMessage` -> respuesta); selectores de ejemplos (`LengthBasedExampleSelector`, `SemanticSimilarityExampleSelector`, MMR) conectados a `FewShotPromptTemplate`/`FewShotChatMessagePromptTemplate` (con embeddings falsos: no semantico); y parsers JSON, XML, CSV y pandas sobre los mismos datos, con la diferencia entre parsear y validar (`PydanticOutputParser`, `with_structured_output`). El tramo de pandas se omite si el paquete no esta instalado | Si (o `MODEL=fake`) |
+| `17_cadenas_memoria_agentes.py` | Cadena de 3 pasos (ubicacion -> plato -> receta -> tiempo): `\|` simple (solo queda la ultima salida) vs `RunnablePassthrough.assign` (se conservan las cuatro), y la version vieja `LLMChain` + `SequentialChain` si `langchain-classic` esta instalado; memoria a mano con `InMemoryChatMessageHistory` (leer antes, escribir despues, mensajes que recibe el modelo en el turno 2) y `trim_messages`, y la via actual `create_agent` + `InMemorySaver` con dos `thread_id`; agente de datos seguro sobre una tabla en memoria con una tool de solo lectura y operaciones y columnas en lista blanca (sin ejecutar codigo del modelo; un pedido invalido vuelve como error) y `ModelCallLimitMiddleware`. Con fake se ve la mecanica, no la calidad | Si (o `MODEL=fake`); la parte C necesita tool calling |
 | `06_flask_app/` | Flask con `POST /generar` que devuelve JSON desde una cadena, y `index.html` | Si |
 | `modelo.py` | Helper: `init_chat_model` segun `MODEL`, o modelo falso | - |
 
@@ -66,7 +67,9 @@ MODEL=fake .venv/bin/python 01-develop-genai-apps-get-started/ejemplos/06_flask_
 - Output parsers: https://reference.langchain.com/python/langchain-core/output_parsers
 - Retrieval/RAG: https://docs.langchain.com/oss/python/langchain/retrieval y vector stores: https://docs.langchain.com/oss/python/integrations/vectorstores
 - Tools: https://docs.langchain.com/oss/python/langchain/tools
-- Agentes: https://docs.langchain.com/oss/python/langchain/agents
+- Agentes: https://docs.langchain.com/oss/python/langchain/agents y middleware: https://docs.langchain.com/oss/python/langchain/middleware/built-in
+- Memoria de corto plazo: https://docs.langchain.com/oss/python/langchain/short-term-memory
+- Migracion a v1 (chains y memoria viejas): https://docs.langchain.com/oss/python/migrate/langchain-v1
 - Prompt chaining: https://docs.langchain.com/oss/python/langgraph/workflows-agents
 - LangGraph (grafo de estados): https://docs.langchain.com/oss/python/langgraph/graph-api
 - Ollama: https://docs.langchain.com/oss/python/integrations/chat/ollama y https://docs.ollama.com
