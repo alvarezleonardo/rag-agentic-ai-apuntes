@@ -74,8 +74,8 @@ MODEL=fake .venv/bin/python 01-develop-genai-apps-get-started/ejemplos/03_lcel_c
   (modelos, mensajes, selectores de ejemplos y output parsers) y cadenas, memoria y agentes del M2.
 - [Labs](01-develop-genai-apps-get-started/labs/m1-prompt-templates/README.md): notebook propio de practica del M1
   (`MODEL=fake` corre sin red).
-- [Ejemplos](01-develop-genai-apps-get-started/ejemplos/README.md): 17 ejemplos (prompt templates,
-  few-shot, LCEL, JSON, agente con tools, Flask, clasificacion, tuning vs contexto, NLP clasico vs LLM, componentes de un prompt, Q&A con RAG minimo, CoT y self-consistency, LCEL y LangGraph, aplicaciones de LangChain, resumen map-reduce, mensajes, selectores de ejemplos y parsers, cadenas con salidas intermedias, memoria y agente de datos seguro).
+- [Ejemplos](01-develop-genai-apps-get-started/ejemplos/README.md): 18 ejemplos (prompt templates,
+  few-shot, LCEL, JSON, agente con tools, Flask, clasificacion, tuning vs contexto, NLP clasico vs LLM, componentes de un prompt, Q&A con RAG minimo, CoT y self-consistency, LCEL y LangGraph, aplicaciones de LangChain, resumen map-reduce, mensajes, selectores de ejemplos y parsers, cadenas con salidas intermedias, memoria y agente de datos seguro, y una mini app completa de atencion al cliente que integra plantillas, ramas en paralelo, salida estructurada con reintento, memoria por conversacion, una tool acotada y streaming).
 
 | Modulo | Lab | Estado |
 |---|---|---|
