@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <title>Generador LangChain + Flask</title>
+</head>
+<body>
+  <h1>Generador</h1>
+  <input id="tema" placeholder="Tema, ej: embeddings">
+  <button onclick="generar()">Generar</button>
+  <pre id="salida"></pre>
+  <script>
+    async function generar() {
+      const r = await fetch("/generar", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({tema: document.getElementById("tema").value})
+      });
+      document.getElementById("salida").textContent = JSON.stringify(await r.json(), null, 2);
+    }
+  </script>
+</body>
+</html>
