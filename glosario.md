@@ -23,6 +23,8 @@ Cursos del certificado (segun el README): 01 Get Started, 02 Build RAG, 03 Vecto
 | Mensajes / Messages | Unidad de entrada y salida de un chat model: lleva un rol (system, human, AI, tool), un contenido y metadatos. El `AIMessage` puede pedir llamadas a tools (`tool_calls`) y el `ToolMessage` devuelve el resultado; `FunctionMessage` es legado. | `[SystemMessage("..."), HumanMessage("...")]` | [LangChain: messages](https://docs.langchain.com/oss/python/langchain/messages) · [ToolMessage](https://reference.langchain.com/python/langchain-core/messages/tool/ToolMessage) | 01, 06, 07 |
 | Selector de ejemplos / Example selector | Componente que elige, segun la entrada, que ejemplos few-shot entran en el prompt: por largo, por similitud de embeddings o por similitud con diversidad (MMR). | `SemanticSimilarityExampleSelector` | [LangChain: example selectors](https://reference.langchain.com/python/langchain-core/example_selectors) | 01, 02 |
 | Analizador de salida / Output parser | Componente que convierte la respuesta del modelo en un dato de Python (`str`, `dict`, lista u objeto). Parsear da forma; validar contra un esquema lo hacen `PydanticOutputParser` o `with_structured_output`. | `JsonOutputParser` | [LangChain: output parsers](https://reference.langchain.com/python/langchain-core/output_parsers) · [structured output](https://docs.langchain.com/oss/python/langchain/structured-output) | 01, 02, 07 |
+| Cadena / Chain | Secuencia de pasos donde la salida de uno es la entrada del siguiente; el programador fija el recorrido. En v1 se escribe con LCEL (`a \| b \| c`); `RunnablePassthrough.assign` conserva las salidas intermedias. `LLMChain` y `SequentialChain` son legado (`langchain-classic`). | `prompt \| llm \| parser` | [LangChain: Runnable](https://reference.langchain.com/python/langchain-core/runnables/base/Runnable) · [RunnablePassthrough](https://reference.langchain.com/python/langchain-core/runnables/passthrough/RunnablePassthrough) | 01, 02, 07 |
+| Memoria de corto plazo / Short-term memory | Historial de la conversacion que la app reenvia al modelo en cada llamada (el modelo no recuerda por si solo). En v1: `create_agent` con `checkpointer` y un `thread_id` por conversacion; las clases `Conversation*Memory` y `RunnableWithMessageHistory` estan deprecadas. | `create_agent(..., checkpointer=InMemorySaver())` | [LangChain: short-term memory](https://docs.langchain.com/oss/python/langchain/short-term-memory) | 01, 06, 07 |
 
 ## Herramientas y frameworks
 
@@ -156,6 +158,8 @@ Al leer material traducido automaticamente aparecen versiones literales que conf
 | Zero-shot (direct) prompting | Prompting directo, sin ejemplos |
 | Prompt constraints | Restricciones en el prompt |
 | Prompt chaining | Encadenamiento de prompts |
+| Chain | Cadena |
+| Short-term memory | Memoria de corto plazo |
 | RAG pipeline | Pipeline (flujo) de RAG |
 
 Notas de contenido: el modelo de OpenAI se llama "o1" (no "GPT-o1", ver estado arriba); "AutoGen" hay que distinguirlo entre Microsoft AutoGen (archivado) y AG2.

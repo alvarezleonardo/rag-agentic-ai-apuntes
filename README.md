@@ -71,11 +71,11 @@ MODEL=fake .venv/bin/python 01-develop-genai-apps-get-started/ejemplos/03_lcel_c
 - [Apuntes](01-develop-genai-apps-get-started/notas.md): vision general, L1 IA generativa, L1b foundation models y
   tuning vs contexto, L1c NLP, panorama de herramientas, L2 aprendizaje en contexto, L3 intro a LangChain, L4 prompting
   avanzado (CoT, self-consistency), L5 LCEL, lab de practica del M1, recetas de prompting, recapitulacion de LangChain con casos de uso reales y conceptos basicos
-  (modelos, mensajes, selectores de ejemplos y output parsers) del M2.
+  (modelos, mensajes, selectores de ejemplos y output parsers) y cadenas, memoria y agentes del M2.
 - [Labs](01-develop-genai-apps-get-started/labs/m1-prompt-templates/README.md): notebook propio de practica del M1
   (`MODEL=fake` corre sin red).
-- [Ejemplos](01-develop-genai-apps-get-started/ejemplos/README.md): 16 ejemplos (prompt templates,
-  few-shot, LCEL, JSON, agente con tools, Flask, clasificacion, tuning vs contexto, NLP clasico vs LLM, componentes de un prompt, Q&A con RAG minimo, CoT y self-consistency, LCEL y LangGraph, aplicaciones de LangChain, resumen map-reduce, mensajes, selectores de ejemplos y parsers).
+- [Ejemplos](01-develop-genai-apps-get-started/ejemplos/README.md): 17 ejemplos (prompt templates,
+  few-shot, LCEL, JSON, agente con tools, Flask, clasificacion, tuning vs contexto, NLP clasico vs LLM, componentes de un prompt, Q&A con RAG minimo, CoT y self-consistency, LCEL y LangGraph, aplicaciones de LangChain, resumen map-reduce, mensajes, selectores de ejemplos y parsers, cadenas con salidas intermedias, memoria y agente de datos seguro).
 
 | Modulo | Lab | Estado |
 |---|---|---|
