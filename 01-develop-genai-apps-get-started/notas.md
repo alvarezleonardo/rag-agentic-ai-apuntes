@@ -3076,10 +3076,356 @@ Porque la respuesta depende de datos que no estan en los documentos: las posicio
 posiciones y redacta la conclusion.
 </details>
 
+## M2 · Conceptos basicos: modelos, mensajes, plantillas y parsers
+
+Las cuatro piezas que rodean a la llamada al modelo: que tipo de modelo es, en que formato recibe la conversacion, como se
+arman los prompts con ejemplos y como se da forma a la respuesta. Lo ya visto no se repite: la tabla de componentes en
+[M1 · L3](#componentes-principales), `PromptTemplate` y `FewShotPromptTemplate` en
+[M1 · L4](#langchain-plantillas-y-few-shot-en-codigo), la cadena `prompt | llm | parser` en
+[M1 · L5](#m1--l5--metodo-de-encadenamiento-lcel) y las salidas JSON con modelos chicos en el [lab](#conocimiento-tecnico-que-deja-la-practica).
+Fuentes oficiales (HTTP 200 y contenido leido el 16/12/2026):
+[messages](https://docs.langchain.com/oss/python/langchain/messages),
+[models](https://docs.langchain.com/oss/python/langchain/models),
+[tools](https://docs.langchain.com/oss/python/langchain/tools),
+[structured output](https://docs.langchain.com/oss/python/langchain/structured-output),
+referencia de [`ToolMessage`](https://reference.langchain.com/python/langchain-core/messages/tool/ToolMessage),
+[`FunctionMessage`](https://reference.langchain.com/python/langchain-core/messages/function/FunctionMessage),
+[`BaseLLM`](https://reference.langchain.com/python/langchain-core/language_models/llms/BaseLLM),
+[example selectors](https://reference.langchain.com/python/langchain-core/example_selectors),
+[output parsers](https://reference.langchain.com/python/langchain-core/output_parsers),
+[`PandasDataFrameOutputParser`](https://reference.langchain.com/python/langchain-classic/output_parsers/pandas_dataframe/PandasDataFrameOutputParser),
+el paper de [MMR para ejemplos (arXiv 2211.13892)](https://arxiv.org/abs/2211.13892) y el codigo instalado en `.venv`
+(langchain 1.5.2, langchain-core 1.9.1, langchain-classic 1.1.0). Todo el codigo de abajo se corrio; el conjunto
+ejecutable esta en [ejemplo 16](ejemplos/16_mensajes_selectores_parsers.py) (`MODEL=fake`, sin red). Lo que no se pudo
+confirmar va marcado "(sin verificar)".
+
+### Resumen de la leccion
+
+- **Dos familias de modelo.** El modelo de lenguaje "de texto" recibe un `str` y devuelve un `str`; el chat model recibe una
+  lista de mensajes y devuelve un mensaje (`AIMessage`). Hoy la doc de LangChain trabaja con chat models.
+- **Un mensaje = rol + contenido (+ metadatos).** Los tipos vigentes son system, human, AI y tool; `function` es legado.
+- **La tool no la "llama" un mensaje.** El `AIMessage` pide la llamada (`tool_calls`), el codigo la ejecuta y el
+  `ToolMessage` devuelve el resultado al modelo.
+- **Prompt template = estructura reutilizable con variables**, para texto (`PromptTemplate`) o para mensajes
+  (`ChatPromptTemplate`).
+- **Example selector = quien decide que ejemplos entran** en un prompt few-shot: por largo, por similitud o por similitud con
+  diversidad (MMR). Se conecta con `example_selector=` en vez de `examples=`.
+- **Output parser = convierte la respuesta en un dato de Python** (dict, lista, objeto). Parsear es dar forma; validar contra
+  un esquema es otra cosa y no todos los parsers lo hacen.
+- **Los parsers no son intercambiables:** JSON y XML devuelven `dict`, CSV una lista de strings, y el de pandas no crea una
+  tabla: interpreta consultas sobre un DataFrame que le pasas.
+
+### Modelo de lenguaje (texto) vs chat model
+
+| | Modelo de texto (`BaseLLM`) | Chat model (`BaseChatModel`) |
+|---|---|---|
+| Entrada | `str` | Lista de mensajes (o un `str`, que se envuelve como `HumanMessage`) |
+| Salida | `str` | `AIMessage` (`.content`, `.tool_calls`, metadatos) |
+| Docstring en langchain-core | "It should take in a prompt and return a string" | Interfaz base de los chat models |
+| Que recomienda la doc hoy | Pagina de integracion de OpenAI para texto: "The latest and most popular OpenAI models are chat completion models"; salvo `gpt-3.5-turbo-instruct`, se remite a la pagina de chat | Es lo que documentan [models](https://docs.langchain.com/oss/python/langchain/models) y `init_chat_model` |
+
+Lectura de esa pagina: [integracion LLM de OpenAI](https://docs.langchain.com/oss/python/integrations/llms/openai) (la cita
+es textual de su aviso). En este repo `obtener_modelo()` siempre devuelve un chat model; no hay un camino de texto.
+Si un proveedor solo ofrece un modelo de texto, se usa su clase `LLM`, y para una cadena `prompt | llm | parser` ambos son
+`Runnable`s, asi que cambia solo el tipo del dato intermedio (`str` o `AIMessage`).
+
+```python
+from langchain_core.language_models.fake import FakeListLLM
+from modelo import obtener_modelo   # el helper de ejemplos/
+
+FakeListLLM(responses=["Madrid"]).invoke("Capital de Espana:")        # 'Madrid'  (str)
+obtener_modelo(respuestas_fake=["Madrid"]).invoke("Capital de Espana?")   # AIMessage(content='Madrid', ...)
+```
+
+### Tipos de mensaje
+
+Un mensaje lleva un **rol** (quien habla), un **contenido** (texto o bloques) y metadatos. La doc lista cuatro tipos
+([messages](https://docs.langchain.com/oss/python/langchain/messages)): system, human, AI y tool. La clase de LangChain y el
+rol que recibe un proveedor al estilo OpenAI (`convert_to_openai_messages`) no se llaman igual:
+
+| Clase | `.type` | Rol OpenAI | Para que sirve |
+|---|---|---|---|
+| `SystemMessage` | `system` | `system` | Instrucciones que preparan el comportamiento (tono, rol, reglas) |
+| `HumanMessage` | `human` | `user` | Lo que dice el usuario; un `str` suelto equivale a uno |
+| `AIMessage` | `ai` | `assistant` | La respuesta del modelo: texto, `tool_calls`, uso de tokens |
+| `ToolMessage` | `tool` | `tool` | El **resultado** de ejecutar una tool, con el `tool_call_id` de la llamada |
+| `FunctionMessage` | `function` | (legado) | Version anterior de `ToolMessage`, sin `tool_call_id` |
+
+**`FunctionMessage` es legado (verificado).** El docstring instalado dice que son "an older version of the `ToolMessage`
+schema" y que no tiene `tool_call_id`; la doc de mensajes ya no lo lista. El `tool_call_id` existe para emparejar cada
+resultado con su pedido cuando el modelo pide varias llamadas en paralelo.
+
+**Un mensaje de tool no "llama" a la funcion.** El ciclo completo, corrido con `MODEL=fake`:
+
+```python
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.tools import tool
+from modelo import obtener_modelo
+
+@tool
+def consultar_stock(sku: str) -> str:
+    """Devuelve las unidades disponibles de un SKU."""
+    return f"12 unidades de {sku}"
+
+pedido = AIMessage("", tool_calls=[{"name": "consultar_stock", "args": {"sku": "A-100"}, "id": "call_1"}])
+llm = obtener_modelo(respuestas_fake=[pedido, AIMessage("Quedan 12 unidades de A-100.")])
+llm = llm.bind_tools([consultar_stock])           # 0) le informa al modelo que tools existen
+
+historial = [SystemMessage("Eres un asistente de inventario."), HumanMessage("Cuanto stock hay del SKU A-100?")]
+respuesta = llm.invoke(historial)                 # 1) el modelo PIDE la llamada: respuesta.tool_calls
+historial.append(respuesta)
+for llamada in respuesta.tool_calls:              # 2) el CODIGO ejecuta la funcion
+    historial.append(consultar_stock.invoke(llamada))   # 3) devuelve un ToolMessage con el RESULTADO
+final = llm.invoke(historial)                     # 4) el modelo redacta con ese resultado
+print(historial[-1].type, historial[-1].content, "|", final.content)
+```
+
+Salida: `tool 12 unidades de A-100 | Quedan 12 unidades de A-100.`, en la secuencia
+`system -> human -> ai(tool_calls) -> tool -> ai`. Sin `bind_tools` un modelo real no sabe que la tool existe y no la pide
+(el modelo falso la "pide" igual porque esta guionado). Dos detalles: (1) `tool.invoke(llamada)` con el dict de la llamada devuelve ya un
+`ToolMessage` (con `tool_call_id`); con otro tipo de entrada devolveria solo el valor; (2) con `MODEL=fake` el modelo no mira los
+mensajes: la secuencia esta guionada, asi que el ejemplo muestra la mecanica del protocolo, no una decision real del modelo.
+El bucle de varios pasos lo automatiza `create_agent` ([ejemplo 05](ejemplos/05_tools_agent.py)).
+
+### Prompt templates: lo que aporta esta leccion
+
+La mecanica esta en [L4](#langchain-plantillas-y-few-shot-en-codigo). Lo que conviene fijar aca:
+
+- **Dos formatos de plantilla:** `PromptTemplate` produce un `str` (para modelos de texto o para un solo mensaje);
+  `ChatPromptTemplate.from_messages([("system", ...), ("human", ...)])` produce **mensajes** y es lo que consume un chat model.
+- **La plantilla no ejecuta nada ni valida la salida:** solo reemplaza variables y arma la entrada.
+- **`MessagesPlaceholder("historial")`** reserva un hueco para insertar una lista de mensajes ya hechos (por ejemplo, el
+  historial de la conversacion o los pares de ejemplos).
+
+### Example selectors
+
+Con `FewShotPromptTemplate(examples=[...])` entran **todos** los ejemplos en cada llamada. Un *example selector* decide cuales
+entran segun la entrada actual. En langchain-core 1.9.1 hay tres (`langchain_core.example_selectors`, comprobado con `__all__`):
+
+| Selector | Criterio | Que necesita | Cuidado |
+|---|---|---|---|
+| `LengthBasedExampleSelector` | Presupuesto de largo: toma ejemplos **en el orden de la lista** mientras entren (`max_length`, por defecto en palabras) | Solo la lista de ejemplos y el `example_prompt` | No elige "los mejores": a mayor entrada, menos ejemplos; si la entrada ya consume el presupuesto, cero |
+| `SemanticSimilarityExampleSelector` | Los `k` ejemplos mas cercanos a la entrada por **embeddings** | `embeddings` + un `VectorStore` (`vectorstore_cls`) | Tan bueno como el modelo de embeddings; `DeterministicFakeEmbedding` no es semantico |
+| `MaxMarginalRelevanceExampleSelector` | Similares **y** diversos entre si (MMR, `fetch_k` candidatos) | Igual que el anterior | Mas costoso que el simple; la clase cita [arXiv 2211.13892](https://arxiv.org/abs/2211.13892) en su docstring |
+
+Se conectan pasando `example_selector=` en lugar de `examples=` (pasar los dos, o ninguno, falla con un `ValidationError` de Pydantic).
+Funciona igual en `FewShotPromptTemplate` y en `FewShotChatMessagePromptTemplate`; ambos llaman a
+`select_examples` con las variables de la invocacion. Corrido:
+
+```python
+from langchain_core.embeddings.fake import DeterministicFakeEmbedding
+from langchain_core.example_selectors import LengthBasedExampleSelector, SemanticSimilarityExampleSelector
+from langchain_core.prompts import ChatPromptTemplate, FewShotChatMessagePromptTemplate, FewShotPromptTemplate, PromptTemplate
+from langchain_core.vectorstores import InMemoryVectorStore
+
+EJEMPLOS = [
+    {"entrada": "feliz", "salida": "triste"},
+    {"entrada": "alto", "salida": "bajo"},
+    {"entrada": "luminoso y soleado", "salida": "oscuro y nublado"},
+    {"entrada": "la cafeteria de la esquina abre temprano", "salida": "la cafeteria de la esquina cierra tarde"},
+]
+ejemplo_prompt = PromptTemplate.from_template("Entrada: {entrada}\nSalida: {salida}")
+
+por_largo = LengthBasedExampleSelector(examples=EJEMPLOS, example_prompt=ejemplo_prompt, max_length=14)
+por_largo.select_examples({"entrada": "frio"})                    # 2 ejemplos: 'feliz', 'alto'
+por_largo.select_examples({"entrada": "una frase de entrada bastante larga para gastar presupuesto de palabras"})   # []
+
+few_shot = FewShotPromptTemplate(example_selector=por_largo, example_prompt=ejemplo_prompt,
+                                 prefix="Da el antonimo de cada entrada.", suffix="Entrada: {entrada}\nSalida:",
+                                 input_variables=["entrada"])
+print(few_shot.format(entrada="frio"))
+
+por_similitud = SemanticSimilarityExampleSelector.from_examples(
+    EJEMPLOS, DeterministicFakeEmbedding(size=32), InMemoryVectorStore, k=2)
+ejemplo_chat = ChatPromptTemplate.from_messages([("human", "{entrada}"), ("ai", "{salida}")])
+chat_few_shot = FewShotChatMessagePromptTemplate(example_selector=por_similitud, example_prompt=ejemplo_chat,
+                                                 input_variables=["entrada"])
+prompt = ChatPromptTemplate.from_messages([("system", "Da el antonimo."), chat_few_shot, ("human", "{entrada}")])
+print([(m.type, m.content) for m in prompt.format_messages(entrada="feliz")])
+```
+
+El selector por largo mide palabras (`re.split(r"\n| ", texto)`, leido en el codigo) y corta en el primer ejemplo que ya no
+entra. El de similitud, con los embeddings falsos del ejemplo, devolvio `luminoso y soleado` y `alto` para "feliz": el orden
+sale de vectores pseudoaleatorios por texto, no del significado. Con embeddings reales (ver [ejemplo 11](ejemplos/11_qa_rag_minimo.py))
+entrarian los mas parecidos en sentido. Es el mismo mecanismo de [Tuning vs enviar contexto](#tuning-vs-enviar-contexto-caso-llamadas-de-clientes)
+(el ejemplo 08 lo hace a mano con similitud por palabras).
+
+### Output parsers: que devuelve cada uno
+
+Un output parser toma la respuesta del modelo y la transforma en un dato de Python. Sirve porque el resto del programa
+necesita un `dict`, una lista o un objeto, no un texto con la forma que el modelo prefiera. Comparacion, todo corrido:
+
+| Parser | Paquete | Devuelve | Notas |
+|---|---|---|---|
+| `StrOutputParser` | `langchain_core.output_parsers` | `str` | Extrae el texto del `AIMessage` |
+| `JsonOutputParser` | `langchain_core.output_parsers` | `dict` | Tolera el bloque ```` ```json ````; **no valida** campos |
+| `PydanticOutputParser` | `langchain_core.output_parsers` | objeto del modelo Pydantic | **Si valida**; falla con `OutputParserException` |
+| `XMLOutputParser` | `langchain_core.output_parsers` | `dict` anidado (listas de dicts), valores `str` | Por defecto usa `defusedxml` (ver abajo) |
+| `CommaSeparatedListOutputParser` | `langchain_core.output_parsers` | `list[str]` | Una lista, no una tabla |
+| `PandasDataFrameOutputParser` | `langchain_classic.output_parsers` | `dict` con el resultado de una consulta | Necesita `pandas`; ver abajo |
+
+Pasos de verificacion (todos con el entorno del repo):
+
+```python
+from langchain_core.output_parsers import CommaSeparatedListOutputParser, JsonOutputParser, XMLOutputParser
+
+JsonOutputParser().parse('{"personas": [{"nombre": "Ana", "edad": 31}]}')   # dict
+XMLOutputParser().parse("<personas><persona><nombre>Ana</nombre><edad>31</edad></persona></personas>")
+# {'personas': [{'persona': [{'nombre': 'Ana'}, {'edad': '31'}]}]}   dict, edad como '31' (str)
+CommaSeparatedListOutputParser().parse("Ana, Luis, Marta")                  # ['Ana', 'Luis', 'Marta']
+```
+
+- **Import viejo.** `from langchain.output_parsers import JsonOutputParser` falla en v1:
+  `ModuleNotFoundError: No module named 'langchain.output_parsers'` (corrido en langchain 1.5.2). El import correcto es
+  `from langchain_core.output_parsers import JsonOutputParser`. Los parsers que solo existian en el paquete viejo viven ahora
+  en `langchain_classic.output_parsers` (el paquete `langchain-classic` 1.1.0 esta instalado porque lo trae `langchain-community`).
+- **XML.** Devuelve un `dict` (no un arbol), con una lista de dicts por nivel y los valores como `str`. El parametro `parser`
+  vale `"defusedxml"` por defecto, que protege de vulnerabilidades del XML de la libreria estandar y exige el paquete
+  `defusedxml`; con `parser="xml"` usa la libreria estandar. En este `.venv` `defusedxml` 0.7.1 esta presente solo como
+  dependencia de `nltk`, no esta en `requirements.txt` (criterio propio: si el entorno cambia, puede faltar y el parser lanza
+  `ImportError`).
+- **CSV.** No hay un "parser CSV a tabla" en langchain-core: `CommaSeparatedListOutputParser` parte una linea por comas y
+  devuelve `list[str]`. Para filas y columnas, el modelo escribe CSV como texto y el codigo lo lee (por ejemplo con
+  `csv.DictReader`, que da `[{'nombre': 'Ana', 'edad': '31'}, ...]`, todo `str`).
+- **pandas.** `PandasDataFrameOutputParser` **no convierte la respuesta en un DataFrame**: recibe un DataFrame
+  (`PandasDataFrameOutputParser(dataframe=df)`) y el modelo escribe una *consulta* con la forma `operacion:columna[filas]`
+  que el parser ejecuta sobre ese DataFrame. Vive en `langchain_classic`; `import pandas` falla en este `.venv` (no esta en
+  `requirements.txt`), asi que lo probe en un directorio temporal fuera del entorno con pandas 3.1.2 y el parser de
+  langchain-classic 1.1.0:
+
+```python
+import pandas as pd
+from langchain_classic.output_parsers import PandasDataFrameOutputParser
+
+df = pd.DataFrame({"ciudad": ["Cordoba", "Rosario", "Salta"], "habitantes": [1500, 1300, 600]})
+p = PandasDataFrameOutputParser(dataframe=df)
+p.parse("mean:habitantes[0..2]")   # {'mean': np.float64(1133.33...)}   operacion sobre filas 0 a 2
+p.parse("max:habitantes[0,2]")     # {'max': np.int64(1500)}
+p.parse("row:0[ciudad]")           # {'0': 'Cordoba'}
+p.parse("mean:inexistente[0..1]")  # lanza OutputParserException: Unsupported request type 'mean'.
+```
+
+  El ultimo caso es un mensaje confuso (la columna no existe, pero el error habla de la operacion). Tambien observe que
+  `column:habitantes[1]` (un solo indice) lanza `OutputParserException: Requested index habitantes is out of bounds` aunque la
+  fila existe: comportamiento de esa version, no lo reporte como bug confirmado (sin verificar en el repositorio de langchain).
+  Para obtener un DataFrame a partir de texto del modelo conviene pedir JSON o CSV y construirlo en el codigo
+  (`pd.DataFrame(dato)` o `pd.read_csv(io.StringIO(texto))`; ambos son codigo propio, no un parser de LangChain).
+
+### Parsear no es validar
+
+`JsonOutputParser(pydantic_object=Persona)` **no valida**: el esquema solo se usa para generar `get_format_instructions()`
+(el campo `pydantic_object` no tiene validacion en `parse`; se comprueba abajo). Si falta un campo, el `dict` sale incompleto sin error.
+`PydanticOutputParser` y `with_structured_output` si contrastan con el esquema:
+
+```python
+from langchain_core.exceptions import OutputParserException
+from langchain_core.messages import AIMessage
+from langchain_core.output_parsers import JsonOutputParser, PydanticOutputParser
+from pydantic import BaseModel, ValidationError
+from modelo import obtener_modelo
+
+class Persona(BaseModel):
+    nombre: str
+    edad: int
+
+incompleto = '{"nombre": "Ana"}'                                   # falta 'edad'
+JsonOutputParser(pydantic_object=Persona).parse(incompleto)          # {'nombre': 'Ana'}   sin error
+try:
+    PydanticOutputParser(pydantic_object=Persona).parse(incompleto)
+except OutputParserException as e:
+    print(str(e).splitlines()[0])   # Failed to parse Persona from completion {"nombre": "Ana"}. Got: 1 validation error ...
+
+pedido = AIMessage("", tool_calls=[{"name": "Persona", "args": {"nombre": "Ana"}, "id": "c1"}])
+try:
+    obtener_modelo(respuestas_fake=[pedido]).with_structured_output(Persona).invoke("Ana")
+except ValidationError as e:
+    print(e.errors()[0]["loc"])     # ('edad',)
+```
+
+| | `JsonOutputParser` | `PydanticOutputParser` | `with_structured_output` |
+|---|---|---|---|
+| Como actua | Parsea el texto despues de generar | Parsea y valida el texto | Pide al modelo un esquema (tool calling o salida nativa) y valida lo que vuelve |
+| JSON mal formado | `OutputParserException: Invalid json output` | `OutputParserException` | Depende de la estrategia del proveedor |
+| Campo faltante | Pasa sin error | Falla | Falla (`ValidationError` con tool calling) |
+| Devuelve | `dict` | objeto Pydantic | objeto Pydantic (o `dict` si el esquema es un dict) |
+| Garantia | Ninguna sobre el contenido | Contrasta tipos y campos, pero el modelo pudo ignorar el formato | Segun la doc, con salida nativa del proveedor "high reliability and strict validation" |
+
+Fuente de la ultima fila: la seccion `ProviderStrategy` de [structured output](https://docs.langchain.com/oss/python/langchain/structured-output)
+(habla de `create_agent`; la garantia concreta para un modelo suelto depende del proveedor: sin verificar proveedor por proveedor).
+En el ejemplo la estrategia es tool calling guionada con `MODEL=fake`: muestra la mecanica, no prueba que un modelo real respete el esquema.
+
+**Por que usar un parser, entonces.** Para dejar de leer texto libre en el resto del programa y tener un tipo conocido
+(`str`, `dict`, lista, objeto). **No** garantiza que el contenido sea correcto: si hace falta que lo sea, hay que validar
+(`PydanticOutputParser`, `with_structured_output`) y ademas verificar en codigo lo que el esquema no puede (ver
+[ejemplo 15](ejemplos/15_resumen_map_reduce.py)). La doc presenta la salida estructurada nativa del proveedor como la opcion de mayor fiabilidad ("Use it when available"); el
+parser queda para modelos sin soporte o para formatos no JSON (XML, listas), criterio propio.
+
+### Confusiones frecuentes
+
+| Idea comun | Version precisa |
+|---|---|
+| "`from langchain.output_parsers import JsonOutputParser`" | Falla en v1 (`ModuleNotFoundError`); usar `langchain_core.output_parsers` |
+| "`FunctionMessage` llama a la funcion" | Ningun mensaje llama a nada: el `AIMessage` pide (`tool_calls`), el codigo ejecuta, y `ToolMessage` (antes `FunctionMessage`) lleva el **resultado** |
+| "Hay que usar `FunctionMessage`" | Es legado; hoy `ToolMessage` con `tool_call_id` |
+| "El parser de pandas devuelve un DataFrame" | Recibe un DataFrame y ejecuta consultas sobre el; vive en `langchain_classic` y necesita `pandas` |
+| "El parser CSV devuelve una tabla" | `CommaSeparatedListOutputParser` devuelve `list[str]` |
+| "`XMLOutputParser` devuelve un arbol XML" | Devuelve un `dict` anidado con valores `str`; requiere `defusedxml` por defecto |
+| "`JsonOutputParser(pydantic_object=...)` valida" | Solo usa el esquema para las instrucciones de formato; no valida |
+| "Un parser evita los errores del modelo" | Da forma, no corrige; el modelo puede devolver texto que no parsea |
+| "El selector por similitud siempre elige lo mas parecido en significado" | Depende de los embeddings; con los falsos del ejemplo no es semantico |
+| "Un modelo de lenguaje y un chat model son lo mismo" | Texto -> texto vs mensajes -> mensaje; la doc actual trabaja con chat models |
+
+### Autoevaluacion
+
+1. Que diferencia hay entre pasarle un `str` a un modelo de texto y a un chat model, y que devuelve cada uno?
+   <details><summary>Respuesta</summary>
+
+   El modelo de texto recibe un `str` y devuelve un `str`. El chat model recibe una lista de mensajes (o un `str`, que se
+   envuelve como `HumanMessage`) y devuelve un `AIMessage`; el texto esta en `.content`.
+   </details>
+
+2. En un ciclo de tool, quien decide llamar a la funcion, quien la ejecuta y que lleva el `ToolMessage`?
+   <details><summary>Respuesta</summary>
+
+   El modelo decide y lo expresa en `AIMessage.tool_calls`; la ejecuta el codigo de la aplicacion (o `create_agent`); el
+   `ToolMessage` lleva el resultado y el `tool_call_id` que lo empareja con la llamada.
+   </details>
+
+3. Un material usa `FunctionMessage(content=..., name=...)`. Que haces en codigo nuevo?
+   <details><summary>Respuesta</summary>
+
+   Usar `ToolMessage(content=..., tool_call_id=...)`. `FunctionMessage` es la version anterior, sin `tool_call_id`, y la doc
+   actual de mensajes ya no lo lista.
+   </details>
+
+4. Tu prompt few-shot tiene 200 ejemplos y la ventana no alcanza. Que selector eliges si no tienes embeddings y cual si los
+   tienes?
+   <details><summary>Respuesta</summary>
+
+   Sin embeddings, `LengthBasedExampleSelector` (corta por presupuesto, pero toma los ejemplos en orden, no los mejores).
+   Con embeddings, `SemanticSimilarityExampleSelector` (los `k` mas cercanos) o `MaxMarginalRelevanceExampleSelector` si se
+   quiere diversidad.
+   </details>
+
+5. El modelo devuelve `{"nombre": "Ana"}` y tu esquema exige `edad`. Que hace `JsonOutputParser(pydantic_object=...)`
+   y que `PydanticOutputParser`?
+   <details><summary>Respuesta</summary>
+
+   `JsonOutputParser` devuelve `{'nombre': 'Ana'}` sin error: el esquema solo alimenta las instrucciones de formato.
+   `PydanticOutputParser` lanza `OutputParserException` por el campo faltante.
+   </details>
+
+6. Quieres un DataFrame a partir de la respuesta del modelo. Sirve `PandasDataFrameOutputParser`?
+   <details><summary>Respuesta</summary>
+
+   No como se espera: recibe un DataFrame ya hecho y ejecuta consultas del tipo `mean:columna[0..2]` sobre el. Para crear la
+   tabla se pide JSON o CSV y se construye en el codigo (`pd.DataFrame(...)`, `pd.read_csv`).
+   </details>
+
 ## Ejemplos de codigo
 
 En [`ejemplos/`](ejemplos/README.md): plantillas de prompts, few-shot, LCEL, JSON, agente con tools, RAG minimo (11), CoT y self-consistency (12), LCEL en detalle y LangGraph (13),
-aplicaciones de LangChain y CoT vs prompt chaining (14), resumen map-reduce y extraccion verificada (15) y app Flask. La practica del M1 esta en [`labs/m1-prompt-templates/`](labs/m1-prompt-templates/README.md). Correr desde la raiz del repo con `MODEL=fake .venv/bin/python 01-develop-genai-apps-get-started/ejemplos/01_prompt_template.py`.
+aplicaciones de LangChain y CoT vs prompt chaining (14), resumen map-reduce y extraccion verificada (15), mensajes, selectores de ejemplos y parsers (16) y app Flask. La practica del M1 esta en [`labs/m1-prompt-templates/`](labs/m1-prompt-templates/README.md). Correr desde la raiz del repo con `MODEL=fake .venv/bin/python 01-develop-genai-apps-get-started/ejemplos/01_prompt_template.py`.
 
 ## Apuntes propios
 

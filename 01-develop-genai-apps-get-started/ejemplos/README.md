@@ -29,6 +29,7 @@ cp .env.example .env     # y editar MODEL segun el proveedor
 | `13_lcel_y_langgraph.py` | LCEL en detalle: `RunnableSequence` vs `\|` con el tipo de cada paso, `RunnableParallel` (error del dict pelado, `dict \| dict`, tiempo paralelo vs secuencial, `batch` con `max_concurrency`), `RunnablePassthrough.assign` + `itemgetter`, `with_fallbacks`/`with_retry`, y un `StateGraph` de LangGraph con dos nodos que ejecutan cadenas LCEL y una arista condicional | Si (o `MODEL=fake`) |
 | `14_aplicaciones_langchain.py` | Cuatro aplicaciones tipicas (resumen, extraccion con `JsonOutputParser` + Pydantic, QA con regla "No se", generacion de email), cada una `prompt \| llm \| parser`; y chain-of-thought (1 llamada) vs prompt chaining (2 llamadas encadenadas) | Si (o `MODEL=fake`) |
 | `15_resumen_map_reduce.py` | Resumen de un texto largo: un solo prompt vs map-reduce con `.batch`; extraccion de cifras a un esquema Pydantic y verificacion en codigo de que cada cifra este en el texto | Si (o `MODEL=fake`) |
+| `16_mensajes_selectores_parsers.py` | Mensajes y parsers sin red: modelo de texto vs chat model, ciclo completo de tool (`AIMessage` con `tool_calls` -> ejecucion en codigo -> `ToolMessage` -> respuesta); selectores de ejemplos (`LengthBasedExampleSelector`, `SemanticSimilarityExampleSelector`, MMR) conectados a `FewShotPromptTemplate`/`FewShotChatMessagePromptTemplate` (con embeddings falsos: no semantico); y parsers JSON, XML, CSV y pandas sobre los mismos datos, con la diferencia entre parsear y validar (`PydanticOutputParser`, `with_structured_output`). El tramo de pandas se omite si el paquete no esta instalado | Si (o `MODEL=fake`) |
 | `06_flask_app/` | Flask con `POST /generar` que devuelve JSON desde una cadena, y `index.html` | Si |
 | `modelo.py` | Helper: `init_chat_model` segun `MODEL`, o modelo falso | - |
 
@@ -60,6 +61,9 @@ MODEL=fake .venv/bin/python 01-develop-genai-apps-get-started/ejemplos/06_flask_
 - Few-shot: https://reference.langchain.com/python/langchain-core/prompts/few_shot/FewShotPromptTemplate
 - LCEL / Runnables: https://reference.langchain.com/python/langchain-core/runnables/base/RunnableSequence
 - Salida estructurada y JsonOutputParser: https://docs.langchain.com/oss/python/langchain/structured-output
+- Mensajes: https://docs.langchain.com/oss/python/langchain/messages y ToolMessage: https://reference.langchain.com/python/langchain-core/messages/tool/ToolMessage
+- Example selectors: https://reference.langchain.com/python/langchain-core/example_selectors
+- Output parsers: https://reference.langchain.com/python/langchain-core/output_parsers
 - Retrieval/RAG: https://docs.langchain.com/oss/python/langchain/retrieval y vector stores: https://docs.langchain.com/oss/python/integrations/vectorstores
 - Tools: https://docs.langchain.com/oss/python/langchain/tools
 - Agentes: https://docs.langchain.com/oss/python/langchain/agents
