@@ -1877,6 +1877,19 @@ plantillas en [L2](#m1--l2--aprendizaje-en-contexto-in-context-learning-y-prompt
 [L4](#m1--l4--metodos-avanzados-de-prompt-engineering); aca se profundiza en como se conectan. Codigo ejecutable:
 [`ejemplos/13_lcel_y_langgraph.py`](ejemplos/13_lcel_y_langgraph.py) (y el basico, [03](ejemplos/03_lcel_chain.py)).
 
+**Ampliacion.** Despues de las secciones basicas se suman, en este orden: el
+[pipe desde cero](#el-pipe-desde-cero-como-lo-resuelve-python) y el paso de una [funcion suelta a una cadena](#de-una-funcion-suelta-a-una-cadena-paso-a-paso),
+[streaming](#streaming-explicado-por-que-mejora-la-experiencia-y-que-lo-corta) y [async](#async-para-quien-no-lo-conoce-ainvoke-abatch-y-cuando-sirve),
+un [caso de ramas en paralelo](#caso-practico-tres-analisis-a-la-vez-y-un-informe-final), la guia de
+[cuando pasar a LangGraph](#cuando-pasar-de-lcel-a-langgraph-senales-y-un-flujo-que-crece) y
+[como inspeccionar una cadena](#como-inspeccionar-una-cadena). Fuentes de esta ampliacion (HTTP 200 el 16/12/2026):
+[modelo de datos de Python](https://docs.python.org/3/reference/datamodel.html), [`asyncio`](https://docs.python.org/3/library/asyncio.html),
+[streaming de LangChain](https://docs.langchain.com/oss/python/langchain/streaming),
+[observabilidad](https://docs.langchain.com/oss/python/langchain/observability),
+[`JsonOutputParser`](https://reference.langchain.com/python/langchain-core/output_parsers/json/JsonOutputParser) y el codigo de
+`langchain-core` 1.9.1 y `langgraph` 1.2.25 en `.venv`. Todo bloque de codigo nuevo de esas secciones se corrio tal cual con
+`MODEL=fake`, salvo los que se marcan como fragmento. Ejemplo integrador: [`ejemplos/18_app_completa_langchain.py`](ejemplos/18_app_completa_langchain.py).
+
 ### Resumen de la leccion
 
 LCEL es la forma de armar un flujo uniendo `Runnable`s con `|`: la salida de cada pieza es la entrada de la siguiente. Solo
@@ -1976,6 +1989,125 @@ cadena = PromptTemplate.from_template("Cual es el simbolo quimico de {elemento}?
 print(cadena.invoke({"elemento": "hierro"}))      # Fe
 ```
 
+### El pipe desde cero: como lo resuelve Python
+
+**Idea intuitiva.** Una cadena es una linea de montaje: cada puesto recibe lo que dejo el anterior, hace lo suyo y se lo pasa
+al siguiente. `a | b | c` es solo la forma corta de escribir "primero `a`, despues `b`, despues `c`". Lo que parece magia
+(`prompt | llm | parser`) es un mecanismo corriente del lenguaje: Python permite que cada clase decida **que significa `|`**
+para sus objetos. En el [modelo de datos de Python](https://docs.python.org/3/reference/datamodel.html#object.__or__) hay dos
+metodos: `__or__` (el objeto esta a la izquierda: `x | otro`) y `__ror__` (esta a la derecha, y el de la izquierda no supo
+resolver la operacion: `otro | x`). Python prueba primero el de la izquierda y, si ese devuelve `NotImplemented` o no existe,
+prueba el de la derecha.
+
+`Runnable` define los dos (`Runnable.__or__` y `Runnable.__ror__` en `langchain_core/runnables/base.py`). Por eso hace falta
+**un `Runnable` de un lado**: una `lambda` o un `dict` no saben hacer `|`, asi que solo cuando hay un `Runnable` al lado
+alguien se hace cargo y convierte al otro (`coerce_to_runnable`: un `Runnable` queda igual, un generador se vuelve
+`RunnableGenerator`, un invocable `RunnableLambda`, un `dict` `RunnableParallel`; cualquier otra cosa lanza `TypeError`).
+Esta es una version didactica del mecanismo en Python puro (no es el codigo real de LangChain, que ademas maneja config,
+async y streaming); corre tal cual, sin modelo:
+
+```python
+class Paso:
+    """Mini version de un Runnable: sabe invocarse y sabe unirse a otro con |."""
+
+    def __init__(self, funcion):
+        self.funcion = funcion
+
+    def invoke(self, entrada):
+        return self.funcion(entrada)
+
+    def __or__(self, otro):            # se llama con  paso | otro
+        otro = a_paso(otro)
+        return Paso(lambda x: otro.invoke(self.invoke(x)))
+
+    def __ror__(self, otro):           # se llama con  otro | paso, si "otro" no sabe hacer |
+        return a_paso(otro) | self
+
+
+def a_paso(objeto):
+    """La 'coercion': un Paso queda igual, un dict se vuelve paralelo, una funcion se envuelve."""
+    if isinstance(objeto, Paso):
+        return objeto
+    if isinstance(objeto, dict):
+        return Paso(lambda x: {clave: a_paso(v).invoke(x) for clave, v in objeto.items()})
+    return Paso(objeto)
+
+
+mayusculas = Paso(lambda t: t.upper())
+cadena = mayusculas | (lambda t: t + "!") | {"texto": lambda t: t, "largo": len}
+print(cadena.invoke("hola"))                      # {'texto': 'HOLA!', 'largo': 5}
+
+con_funcion_a_la_izquierda = (lambda t: t.strip()) | mayusculas      # lambda no tiene __or__: Python llama a Paso.__ror__
+print(con_funcion_a_la_izquierda.invoke("  hola "))                  # HOLA
+
+try:
+    (lambda t: t) | (lambda t: t)                                     # ningun lado sabe hacer |
+except TypeError as e:
+    print("TypeError:", e)
+
+print({"a": 1} | {"b": 2})                                            # dict | dict es la union de Python
+```
+
+Salida: `{'texto': 'HOLA!', 'largo': 5}`, `HOLA`, `TypeError: unsupported operand type(s) for |: 'function' and 'function'` y
+`{'a': 1, 'b': 2}`. Se lee asi: la primera linea encadena tres cosas (un `Paso`, una funcion y un `dict`) y devuelve
+**un solo objeto** que, al invocarse, corre todo de izquierda a derecha; la tercera muestra por que dos `lambda` no se pueden
+unir; y la cuarta, por que `dict | dict` no es una cadena (Python lo resuelve antes de que nadie mire si hay un `Runnable`).
+La diferencia mas importante con el codigo real: `Runnable.__or__` **no** devuelve `NotImplemented` cuando no puede convertir
+al otro lado; lanza `TypeError` directamente (lo dice su docstring) para que no se cuele un `__ror__` ajeno.
+
+### De una funcion suelta a una cadena, paso a paso
+
+Se parte de una funcion comun y se llega a una cadena con plantilla, modelo y parser. Cada escalon agrega una sola cosa.
+
+```python
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableLambda
+from modelo import obtener_modelo
+
+
+def limpiar(texto):                       # paso 0: una funcion Python comun
+    return " ".join(texto.split())
+
+
+print(limpiar("  hola    mundo \n"))                                  # hola mundo
+
+paso_limpiar = RunnableLambda(limpiar)    # paso 1: la misma funcion, ahora con invoke/batch/stream
+print(paso_limpiar.invoke("  hola    mundo \n"))                     # hola mundo
+print(paso_limpiar.batch(["  a   b ", "c    d  "]))                  # ['a b', 'c d']
+
+# paso 2: una cadena de datos. La funcion de la derecha se convierte sola en RunnableLambda.
+a_dict = paso_limpiar | (lambda t: {"texto": t})
+print(a_dict.invoke("  hola    mundo \n"))                           # {'texto': 'hola mundo'}
+
+# paso 3: se agrega la plantilla, el modelo y el parser
+resumir = ChatPromptTemplate.from_template("Resumi en una frase: {texto}")
+cadena = a_dict | resumir | obtener_modelo(respuestas_fake=["Saludo al mundo."]) | StrOutputParser()
+print(cadena.invoke("  hola    mundo \n"))                           # Saludo al mundo.
+
+# Variante con lambda que arma el prompt: anda, pero no valida variables ni se puede inspeccionar
+con_lambda = paso_limpiar | (lambda t: f"Resumi en una frase: {t}") | obtener_modelo(respuestas_fake=["Saludo al mundo."]) | StrOutputParser()
+print(con_lambda.invoke("  hola    mundo \n"))                       # Saludo al mundo.
+
+print(resumir.input_schema.model_json_schema()["required"])           # ['texto']
+```
+
+Que entra y que sale en cada escalon: `limpiar` recibe un `str` y devuelve un `str`; `paso_limpiar` hace lo mismo pero ahora
+tiene `.batch` y `.stream`; `a_dict` convierte ese `str` en `{'texto': ...}`, que es lo que la plantilla necesita porque
+espera un dict con su variable; el modelo recibe el `ChatPromptValue` y devuelve un `AIMessage`; el parser lo vuelve `str`.
+Un detalle comprobado: una plantilla con **una sola** variable tambien acepta un `str` suelto (`resumir.invoke("hola")`
+anda), pero con dos o mas lanza `TypeError: Expected mapping type as input to ChatPromptTemplate. Received <class 'str'>`;
+conviene armar siempre el dict, que ademas deja explicito que variable es cual.
+
+| | `RunnableLambda` / funcion | `ChatPromptTemplate` |
+|---|---|---|
+| Sirve para | Transformar datos: limpiar, filtrar, juntar, calcular, llamar a una API | Armar el prompt: texto fijo mas variables y roles de mensaje |
+| Valida las variables | No: es codigo libre | Si: falta una variable y avisa cual (ver [plantillas](#plantillas-paso-a-paso-prompttemplate-chatprompttemplate-variables-y-huecos)) |
+| Se puede inspeccionar | Poco (`input_schema` generico) | Si: `input_variables`, `input_schema`, `format_messages` |
+| Se integra con few-shot y `MessagesPlaceholder` | No | Si |
+
+Criterio propio: la funcion para **datos**, la plantilla para **prompts**; mezclarlas funciona pero hace mas dificil depurar.
+
 ### RunnableParallel y coercion de dicts
 
 `RunnableParallel` da **la misma entrada** a cada rama y devuelve un dict con una clave por rama. Se crea con
@@ -2072,10 +2204,155 @@ fiable = paso.with_retry(stop_after_attempt=3)           # RunnableRetry
 ### Streaming de tokens
 
 `cadena.stream(entrada)` devuelve los fragmentos a medida que salen; `astream` es el equivalente async. Requiere que **cada
-paso despues del modelo sepa streamear** (el `StrOutputParser` si; una `lambda` comun no, ver arriba). Con el modelo falso
-sale caracter por caracter (`['h', 'o', 'l', 'a', ...]`); con uno real, trozos de tokens. Ejemplo basico en el
+paso despues del modelo sepa streamear** (el `StrOutputParser` si; una `lambda` comun no, ver arriba). Con `FakeListChatModel`
+sale caracter por caracter (`['h', 'o', 'l', 'a', ...]`) y el modelo falso de `modelo.py` entrega todo en un solo trozo
+(`['hola mundo']`, comprobado); con uno real, trozos de tokens. Ejemplo basico en el
 [03](ejemplos/03_lcel_chain.py). Los modos de streaming de LangGraph (`StreamMode` en `langgraph/types.py`: `values`, `updates`, `checkpoints`, `tasks`,
 `debug`, `messages`, `custom`, `tools`) estan en https://docs.langchain.com/oss/python/langgraph/streaming.
+
+### Streaming explicado: por que mejora la experiencia y que lo corta
+
+**Idea intuitiva.** Un modelo genera la respuesta pieza por pieza (tokens). Con `invoke` la app espera a que termine toda
+la generacion y recien ahi muestra algo: si la respuesta tarda 8 segundos, el usuario mira una pantalla vacia 8 segundos.
+Con `stream` la app recibe cada pieza apenas existe y puede mostrarla: el tiempo total es el mismo, pero lo que el usuario
+percibe es la espera hasta el **primer** trozo (suele ser una fraccion de segundo), no hasta el ultimo. Ademas se puede
+cortar si la respuesta ya no sirve y se puede empezar a procesar (por ejemplo, leer en voz alta) antes de tener todo.
+
+Para medirlo sin red se usa `FakeListChatModel`, que emite la respuesta caracter por caracter y espera `sleep` segundos entre
+uno y otro, como si fueran tokens (el modelo falso de `modelo.py` entrega todo junto, por eso aca no se usa). Cada bloque
+corre tal cual, sin modelo real:
+
+```python
+import asyncio
+import time
+
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableLambda
+
+llm = FakeListChatModel(responses=["Hola, que tal"], sleep=0.05)
+cadena = ChatPromptTemplate.from_template("Saluda a {nombre}") | llm | StrOutputParser()
+
+# 1) invoke: devuelve todo junto, al final. (Este modelo falso no simula la espera en invoke, solo en stream;
+#    con un modelo real, invoke tardaria lo mismo que el total de stream.)
+print("invoke :", cadena.invoke({"nombre": "Ana"}))
+
+# 2) stream: el primer trozo llega enseguida y el resto va saliendo
+t0 = time.perf_counter()
+trozos = []
+for trozo in cadena.stream({"nombre": "Ana"}):
+    if not trozos:
+        print(f"stream : primer trozo '{trozo}' a los {time.perf_counter() - t0:.2f} s")
+    trozos.append(trozo)
+print(f"stream : {len(trozos)} trozos, total {time.perf_counter() - t0:.2f} s, unidos: '{''.join(trozos)}'")
+
+
+# 3) astream: lo mismo, para codigo async (se corre con asyncio.run)
+async def main():
+    partes = []
+    async for trozo in cadena.astream({"nombre": "Ana"}):
+        partes.append(trozo)
+    print("astream:", len(partes), "trozos")
+
+asyncio.run(main())
+
+# 4) Un paso intermedio comun recibe la entrada COMPLETA y corta el streaming
+con_corte = cadena | RunnableLambda(lambda t: t.upper())
+print("con lambda  :", list(con_corte.stream({"nombre": "Ana"})))
+
+# 5) Una funcion generador (recibe un iterador y entrega trozos) lo conserva
+def mayusculas(trozos):
+    for t in trozos:
+        yield t.upper()
+
+con_generador = cadena | mayusculas
+print("con generador:", len(list(con_generador.stream({"nombre": "Ana"}))), "trozos")
+```
+
+Salida (los tiempos varian unas centesimas): `invoke : Hola, que tal`; `stream : primer trozo 'H' a los 0.05 s`;
+`stream : 13 trozos, total 0.70 s, unidos: 'Hola, que tal'`; `astream: 13 trozos`; `con lambda  : ['HOLA, QUE TAL']`
+(un solo trozo) y `con generador: 13 trozos`. Que se aprende de cada linea:
+
+- **Que entra y que sale.** `stream` devuelve un iterador de `str` (un trozo por vuelta, no la respuesta); `''.join(trozos)`
+  reconstruye el texto completo. `astream` es lo mismo pero con `async for`.
+- **Que pasos lo cortan.** Streamea todo lo que pueda procesar de a trozos: el modelo, `StrOutputParser`, un generador.
+  Lo corta cualquier paso que necesite la entrada **completa**: una `RunnableLambda` comun. Los parsers JSON si streamean,
+  pero entregan **estados parciales**: con el modelo falso, `JsonOutputParser` emitio 7 veces un dict que crece
+  (`{}`, `{'nombre': ''}`, `{'nombre': 'A'}`... hasta `{'nombre': 'Ana', 'edad': 31}`) y `PydanticOutputParser` emitio
+  objetos (`P(nombre='Ana', edad=3)` y despues `edad=31`): un valor parcial no es el final, asi que no se debe usar un
+  numero o un campo hasta que termine el stream. Regla practica (criterio propio): lo que necesita "ver todo" (validar,
+  guardar, decidir) va despues de juntar los trozos.
+- **Con un modelo real** llegan trozos de varios caracteres (tokens), no de a uno; el codigo es el mismo.
+- **En una app web** se enchufa a la respuesta en streaming del framework (Server-Sent Events, WebSocket); eso ya es de
+  Flask u otro, no de LangChain. Los modos de streaming de agentes y grafos (`messages`, `updates`, `values`...) estan en
+  la [doc de streaming](https://docs.langchain.com/oss/python/langchain/streaming).
+- **Con ramas en paralelo** (`RunnableParallel`) el stream emite dicts de **una sola clave** por trozo, mezclados en el orden
+  en que llegan (se comprobo con dos ramas: `{'a': 'h'}`, `{'b': 'x'}`, `{'b': 'y'}`, `{'a': 'o'}`...); quien consume el
+  stream tiene que acumularlos por clave.
+
+### Async para quien no lo conoce: `ainvoke`, `abatch` y cuando sirve
+
+**Idea intuitiva.** Casi todo el tiempo de una app con modelo se pasa **esperando** (la red, el proveedor). Con codigo normal
+(sincrono), mientras una llamada espera el programa no hace nada mas: tres llamadas de 1 segundo tardan 3. El codigo async
+(`async def` / `await`, modulo [`asyncio`](https://docs.python.org/3/library/asyncio.html)) permite que, mientras una espera,
+otra avance: las tres llamadas esperan **a la vez** y todo tarda cerca de 1 segundo. No hace al modelo mas rapido; usa mejor
+el tiempo muerto. Dos reglas basicas: `await` solo se puede usar dentro de una funcion `async def`, y una funcion async se
+arranca desde codigo normal con `asyncio.run(main())` (no se llama a `asyncio.run` dentro de un programa que ya tiene un
+bucle de eventos corriendo, como un notebook o un servidor async: ahi se usa `await` directo).
+
+Todo `Runnable` tiene la version async de cada metodo: `ainvoke`, `abatch`, `astream`. Con una espera simulada de 0.3 s:
+
+```python
+import asyncio
+import time
+
+from langchain_core.runnables import RunnableLambda
+
+
+async def consultar(x):
+    """Simula una llamada que espera la red (un modelo, una API)."""
+    await asyncio.sleep(0.3)
+    return x * 2
+
+
+paso = RunnableLambda(consultar)          # una corrutina se convierte en un RunnableLambda async
+
+
+async def main():
+    t0 = time.perf_counter()
+    print(await paso.ainvoke(5), f"({time.perf_counter() - t0:.2f} s)")                 # una llamada
+
+    t0 = time.perf_counter()
+    print(await paso.abatch([1, 2, 3, 4, 5]), f"({time.perf_counter() - t0:.2f} s)")    # cinco a la vez
+
+    t0 = time.perf_counter()
+    for n in range(5):                                                                  # cinco, una despues de otra
+        await paso.ainvoke(n)
+    print(f"en fila: {time.perf_counter() - t0:.2f} s")
+
+    t0 = time.perf_counter()
+    resultados = await asyncio.gather(paso.ainvoke(1), paso.ainvoke(2), paso.ainvoke(3))  # a mano, con gather
+    print(resultados, f"({time.perf_counter() - t0:.2f} s)")
+
+asyncio.run(main())
+```
+
+Salida: `10 (0.31 s)`, `[2, 4, 6, 8, 10] (0.30 s)`, `en fila: 1.51 s` y `[2, 4, 6] (0.30 s)`. Las cinco llamadas de `abatch`
+tardaron lo mismo que una; en fila, cinco veces mas. Cuando sirve y cuando no:
+
+| Situacion | Conviene async? |
+|---|---|
+| Servidor que atiende muchos usuarios a la vez (FastAPI, por ejemplo) | Si: un pedido que espera no bloquea a los demas |
+| Procesar muchas entradas independientes (`abatch`, o `batch` con hilos) | Si: se superponen las esperas |
+| Una consulta suelta desde un script | No hace falta: `invoke` alcanza |
+| Calculo pesado en CPU (no espera nada) | No: async no acelera calculo; hace falta otro proceso |
+
+Detalles verificados en la seccion de [`RunnableParallel`](#runnableparallel-y-coercion-de-dicts): `ainvoke` usa
+`asyncio.gather` y una funcion sincrona dentro de una cadena async se ejecuta en el pool de hilos de asyncio. `batch` (sync)
+tambien superpone esperas, con hilos; async lo logra sin hilos y escala mejor cuando son muchas llamadas (criterio propio, sin
+medicion). Con el limite de tasa del proveedor en mente: lanzar 500 llamadas a la vez puede provocar errores 429; el `config`
+`{"max_concurrency": n}` acota cuantas corren juntas.
 
 ### Diagrama de flujo de datos: secuencia + paralelo
 
@@ -2100,6 +2377,62 @@ ChatPromptTemplate -> chat model -> StrOutputParser     ->  str
 
 Regla para razonar un error de tipos: cada flecha entrega un tipo; el siguiente paso tiene que aceptarlo. El prompt exige
 `dict`, el modelo acepta `PromptValue`/`str`/mensajes, el parser de texto acepta `AIMessage`/`str`.
+
+### Caso practico: tres analisis a la vez y un informe final
+
+Situacion: llega un texto (una nota, un correo, una resena) y se quiere un informe corto que combine **tres cosas
+independientes**: un resumen, los temas y el tono. Como ninguna depende de otra, se pueden pedir a la vez (tres llamadas
+en paralelo) y despues juntar los resultados en una cuarta llamada. El recorrido es el del diagrama anterior; este es el
+codigo completo, con una rama por modelo falso para que cada una devuelva lo suyo:
+
+```python
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableParallel
+from modelo import obtener_modelo
+
+TEXTO = ("La nueva linea de colectivos electricos llega a Rosario el lunes. Los vecinos celebran la baja del ruido, "
+         "aunque algunos reclaman que las paradas siguen sin refugios y que el boleto subio.")
+
+
+def rama(instruccion, respuesta):
+    """Una rama = plantilla + modelo + parser. Cada rama recibe el MISMO dict {'texto': ...}."""
+    return (ChatPromptTemplate.from_template(instruccion + "\n\nTexto: {texto}")
+            | obtener_modelo(respuestas_fake=[respuesta]) | StrOutputParser())
+
+
+analisis = RunnableParallel(
+    resumen=rama("Resumi el texto en una frase.", "Llegan colectivos electricos a Rosario, con reclamos por paradas y boleto."),
+    temas=rama("Lista 3 temas del texto, separados por coma.", "transporte, ruido, tarifas"),
+    tono=rama("Describi el tono del texto en una palabra.", "mixto"),
+)
+print(analisis.invoke({"texto": TEXTO}))
+# {'resumen': 'Llegan ...', 'temas': 'transporte, ruido, tarifas', 'tono': 'mixto'}
+
+informe = ChatPromptTemplate.from_template(
+    "Redacta un informe de 2 lineas con estos datos.\nResumen: {resumen}\nTemas: {temas}\nTono: {tono}")
+final = analisis | informe | obtener_modelo(respuestas_fake=["Informe: llegan buses electricos; tono mixto."]) | StrOutputParser()
+
+print(final.invoke({"texto": TEXTO}))                                   # el dict de arriba llena la plantilla final
+print(informe.input_variables)                                          # ['resumen', 'temas', 'tono']
+```
+
+Paso a paso: (1) entra `{'texto': TEXTO}`; (2) `RunnableParallel` se lo da **igual** a las tres ramas, que corren en hilos;
+(3) cada rama devuelve un `str` y el paralelo los junta en `{'resumen': ..., 'temas': ..., 'tono': ...}`; (4) ese dict
+entra a la plantilla `informe`, cuyas variables (`resumen`, `temas`, `tono`) **coinciden con las claves**: si no coincidieran,
+la plantilla fallaria con `KeyError` indicando la que falta; (5) el modelo redacta y el parser devuelve el `str` final.
+
+Puntos a tener en cuenta (verificados salvo que se indique):
+
+- **El paralelo es tan lento como su rama mas lenta**, y si una rama lanza una excepcion, `invoke` la propaga y no hay
+  informe parcial. Para tolerar fallos se envuelve cada rama con `with_retry` o `with_fallbacks`
+  ([Fallbacks y reintentos](#fallbacks-y-reintentos)).
+- **El costo no baja**: son tres llamadas tanto en serie como en paralelo; lo que baja es la latencia.
+- **Un modelo falso por rama** (como en el [ejemplo 13](ejemplos/13_lcel_y_langgraph.py)) evita que el orden de las
+  respuestas dependa de que hilo llega primero. Con un modelo real, las tres ramas pueden compartir el mismo.
+- **Cuando no conviene**: si el resumen necesita los temas (uno depende del otro), no son independientes y van en secuencia.
+- **Alternativa en un solo prompt** pidiendo las tres cosas a la vez: una llamada en vez de cuatro, mas barato, pero los
+  tres resultados salen mezclados en un texto y cuesta mas controlar y depurar cada uno (criterio propio).
 
 ### LCEL vs LangGraph
 
@@ -2143,6 +2476,189 @@ app.invoke({"texto": "Mi pedido llego roto"})
 ```
 
 Un nodo devuelve solo **la actualizacion parcial** del estado; las claves sin reducer se sobreescriben.
+
+### Cuando pasar de LCEL a LangGraph: senales y un flujo que crece
+
+La tabla de [LCEL vs LangGraph](#lcel-vs-langgraph) dice **que** es cada uno; esta seccion dice **cuando** cambiar. La regla
+corta (criterio propio, apoyada en que la [doc de LangGraph](https://docs.langchain.com/oss/python/langgraph/overview) lo
+presenta como orquestacion de bajo nivel para flujos con estado y de larga duracion): se empieza con una cadena y se pasa
+a un grafo **cuando aparece una de estas senales**, no antes.
+
+| Senal en el flujo | Por que una cadena ya no alcanza | Que aporta el grafo |
+|---|---|---|
+| "Repetir hasta que..." (reintentar, pedir un dato que falta, corregir y volver a evaluar) | `a \| b \| c` no vuelve atras: no hay ciclos | Una arista que vuelve a un nodo anterior, con un tope de vueltas |
+| Varios pasos leen y modifican un **mismo** dato (contador, lista de pendientes, resultados parciales) | En LCEL cada paso solo ve la salida del anterior; hay que arrastrar un dict a mano | Un estado explicito que cada nodo lee y actualiza |
+| Hay que **pausar** y retomar (esperar una aprobacion humana, un dato del usuario) o sobrevivir a una caida | Una cadena corre de principio a fin en una llamada | Persistencia con `checkpointer` y pausas (human-in-the-loop) |
+| Muchas ramas, o ramas que se cruzan, o decisiones en varios puntos | `RunnableBranch`/lambdas anidadas se vuelven ilegibles | Nodos y aristas condicionales visibles y dibujables |
+| Se quiere ver o depurar **por donde paso** la ejecucion | La traza de una cadena anidada es larga | Cada nodo es un paso con nombre; el estado se puede inspeccionar |
+
+Y senales de que **no** hace falta: el flujo es siempre el mismo orden, las ramas son independientes (un `RunnableParallel`)
+o el ruteo es de un solo nivel (una funcion que devuelve la cadena). Pasar a un grafo "por si acaso" agrega conceptos
+(estado, nodos, compilar) sin ganar nada.
+
+**El mismo flujo creciendo.** Atencion a clientes en tres etapas. Las etapas 1 y 2 son LCEL; la 3 introduce un requisito con
+ciclo ("si falta el numero de pedido, preguntarlo y volver a intentar, hasta 3 veces") y por eso necesita un grafo. Los
+nodos reutilizan la cadena de la etapa 1. Con `MODEL=fake` el "extractor" esta simulado (el dato aparece al segundo
+intento); con un modelo real ahi iria una cadena que extrae el numero del mensaje:
+
+```python
+from typing import Literal, TypedDict
+
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableLambda
+from langgraph.graph import END, START, StateGraph
+from modelo import obtener_modelo
+
+
+def cadena(plantilla, *respuestas):
+    return ChatPromptTemplate.from_template(plantilla) | obtener_modelo(respuestas_fake=list(respuestas)) | StrOutputParser()
+
+
+# ETAPA 1: una cadena lineal. Alcanza mientras el recorrido es siempre el mismo.
+responder = cadena("Responde la consulta del cliente: {consulta}", "Su pedido sale hoy.")
+print("etapa 1:", responder.invoke({"consulta": "Cuando sale mi pedido?"}))
+
+# ETAPA 2: se agrega un ruteo por categoria. Sigue siendo LCEL: una funcion que devuelve la cadena a ejecutar.
+clasificar = cadena("Clasifica en 'queja' o 'consulta': {consulta}", "queja")
+derivar = cadena("Redacta una derivacion a un humano para: {consulta}", "Derivado a un agente humano.")
+
+
+def ruta(entrada):
+    categoria = clasificar.invoke(entrada).strip().lower()
+    return derivar if categoria == "queja" else responder
+
+
+con_ruteo = RunnableLambda(ruta)
+print("etapa 2:", con_ruteo.invoke({"consulta": "Mi pedido llego roto"}))
+
+
+# ETAPA 3: ahora se pide "si falta el numero de pedido, preguntarlo y volver a intentar, hasta 3 veces".
+# Hay un CICLO y un estado que crece (intentos, datos): eso ya es un grafo.
+class Estado(TypedDict, total=False):
+    consulta: str
+    pedido: str
+    intentos: int
+    respuesta: str
+
+
+def extraer_pedido(estado: Estado) -> dict:
+    # Con un modelo real aca iria una cadena que extrae el numero. Aqui se simula: aparece al segundo intento.
+    intentos = estado.get("intentos", 0) + 1
+    return {"intentos": intentos, "pedido": "A-100" if intentos >= 2 else ""}
+
+
+def pedir_dato(estado: Estado) -> dict:
+    print(f"  intento {estado['intentos']}: falta el numero de pedido, se le pregunta al cliente")
+    return {}
+
+
+def redactar(estado: Estado) -> dict:
+    return {"respuesta": responder.invoke({"consulta": f"{estado['consulta']} (pedido {estado['pedido']})"})}
+
+
+def siguiente(estado: Estado) -> Literal["redactar", "pedir_dato", "__end__"]:
+    if estado["pedido"]:
+        return "redactar"
+    return "pedir_dato" if estado["intentos"] < 3 else END
+
+
+g = StateGraph(Estado)
+g.add_node("extraer_pedido", extraer_pedido)
+g.add_node("pedir_dato", pedir_dato)
+g.add_node("redactar", redactar)
+g.add_edge(START, "extraer_pedido")
+g.add_conditional_edges("extraer_pedido", siguiente)
+g.add_edge("pedir_dato", "extraer_pedido")          # esta arista cierra el ciclo
+g.add_edge("redactar", END)
+app = g.compile()
+print("etapa 3:", app.invoke({"consulta": "Cuando sale mi pedido?"}))
+```
+
+Salida: `etapa 1: Su pedido sale hoy.`, `etapa 2: Derivado a un agente humano.`, la linea
+`  intento 1: falta el numero de pedido, se le pregunta al cliente` y
+`etapa 3: {'consulta': 'Cuando sale mi pedido?', 'pedido': 'A-100', 'intentos': 2, 'respuesta': 'Su pedido sale hoy.'}`.
+Que mirar: en la etapa 3 el **estado** (`Estado`) es la memoria compartida (`intentos`, `pedido`); cada nodo devuelve solo lo
+que cambia; `siguiente` decide entre `redactar`, `pedir_dato` o terminar (`END`) y la arista `pedir_dato -> extraer_pedido`
+es el ciclo. El tope de 3 intentos esta **en el codigo** (`estado["intentos"] < 3`): un ciclo sin tope puede no terminar
+(LangGraph tambien corta por `recursion_limit`, ver [Agentes](#agentes-el-modelo-decide-que-hacer)). Si el cliente no responde
+nunca, tras el tercer intento el grafo termina sin `respuesta`; ese caso hay que contemplarlo en la aplicacion.
+
+### Como inspeccionar una cadena
+
+Cuando una cadena da algo raro, antes de sospechar del modelo conviene ver **que armo** y **que paso por cada paso**. Cinco
+formas, de la mas barata a la mas completa:
+
+```python
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableLambda
+from modelo import obtener_modelo
+
+prompt = ChatPromptTemplate.from_template("Resumi en una frase: {texto}")
+cadena = prompt | obtener_modelo(respuestas_fake=["Un resumen."]) | StrOutputParser()
+
+# 1) Que pasos tiene y que forma de entrada espera (no llama al modelo)
+print([type(p).__name__ for p in cadena.steps])                       # ['ChatPromptTemplate', 'ModeloFalso', 'StrOutputParser']
+print(cadena.input_schema.model_json_schema()["required"])           # ['texto']
+print(cadena.output_schema.model_json_schema()["type"])              # string
+
+# 2) El grafo como texto. print_ascii() pide el paquete extra `grandalf`, que NO esta en requirements.txt:
+try:
+    cadena.get_graph().print_ascii()
+except ImportError as e:
+    print("print_ascii:", e)
+# draw_mermaid() devuelve texto y no necesita paquetes extra; se pega en un visor Mermaid.
+print([l.strip() for l in cadena.get_graph().draw_mermaid().splitlines() if "-->" in l])
+print([n.name for n in cadena.get_graph().nodes.values()])
+
+# 3) Espiar un paso intermedio: un "tap" que imprime y devuelve el valor sin tocarlo
+def espiar(etiqueta):
+    def _tap(valor):
+        print(f"  [{etiqueta}] {type(valor).__name__}: {str(valor)[:60]!r}")
+        return valor
+    return RunnableLambda(_tap)
+
+con_espias = prompt | espiar("prompt") | obtener_modelo(respuestas_fake=["Un resumen."]) | espiar("modelo") | StrOutputParser()
+print(con_espias.invoke({"texto": "Una nota larga sobre colectivos."}))
+
+
+# 4) Callbacks: reciben eventos de todos los pasos sin cambiar la cadena
+class Registro(BaseCallbackHandler):
+    def on_chain_start(self, serialized, inputs, **kwargs):
+        print("  inicia  :", kwargs.get("name"))
+
+    def on_llm_start(self, serialized, prompts, **kwargs):
+        print("  llamada al modelo")
+
+    def on_chat_model_start(self, serialized, messages, **kwargs):
+        print("  chat model recibe", len(messages[0]), "mensaje(s)")
+
+
+cadena.invoke({"texto": "Nota."}, config={"callbacks": [Registro()]})
+```
+
+Salida: la lista de pasos `['ChatPromptTemplate', 'ModeloFalso', 'StrOutputParser']`, la entrada requerida `['texto']`, el
+tipo de salida `string`, y el aviso `print_ascii:` seguido de "Install grandalf to draw graphs" (el comando que sugiere es `pip install grandalf`). Despues las aristas
+del grafo (`PromptInput --> ChatPromptTemplate;`, `ChatPromptTemplate --> ModeloFalso;`...), los nombres de los nodos, las dos
+lineas de los espias (el `ChatPromptValue` que entra al modelo y el `AIMessage` que sale) y los eventos del callback.
+
+- **`print_ascii()` necesita un paquete extra.** `get_graph().print_ascii()` pide `grandalf`, que **no** esta en
+  `requirements.txt` (se comprobo: `ImportError`). No se instalo nada: se usa `draw_mermaid()`, que devuelve texto y no
+  necesita paquetes extra, o se leen `get_graph().nodes` y `.edges`. (Dibujar un PNG con `draw_mermaid_png()` es otra
+  via; no la probe, sin verificar si pide red u otros paquetes.)
+- **`input_schema` / `output_schema`** muestran que dict espera la cadena y que devuelve, sin llamar al modelo: es la forma
+  mas rapida de ver, por ejemplo, que una variable de la plantilla no esta llegando.
+- **Espiar un paso**: un `RunnableLambda` que imprime y devuelve su entrada sin tocarla se puede intercalar en cualquier
+  punto y se saca despues; es lo que hace el [ejemplo 17](ejemplos/17_cadenas_memoria_agentes.py) para ver el prompt exacto que
+  recibe el modelo.
+- **Callbacks** (`config={"callbacks": [...]}`) reciben eventos de **todos** los pasos sin modificar la cadena. Con
+  `astream_events` (async) se obtiene el mismo tipo de informacion como un flujo de eventos
+  ([doc de streaming](https://docs.langchain.com/oss/python/langchain/streaming)).
+- **Trazas con LangSmith**: la forma mas completa (arbol de llamadas, entradas, salidas, tokens y tiempos). Hay que activarla
+  con variables de entorno; ver la confusion 9 mas abajo y la
+  [guia de observabilidad](https://docs.langchain.com/oss/python/langchain/observability) (cuidado con datos sensibles).
 
 ### Confusiones frecuentes
 
@@ -2301,6 +2817,42 @@ medicion comparativa).
 
     Conecta la salida de un paso con la entrada del siguiente y arma un `RunnableSequence`. Nunca paraleliza (eso es
     `RunnableParallel`), ni reemplaza a LangGraph, ni convierte tipos a mano.
+    </details>
+
+11. `(lambda t: t.strip()) | (lambda t: t.upper())` lanza `TypeError`. Por que, y que cambia si una de las dos es un
+    `RunnableLambda`?
+    <details><summary>Respuesta</summary>
+
+    Python resuelve `a | b` llamando a `a.__or__(b)` y, si no existe o devuelve `NotImplemented`, a `b.__ror__(a)`. Una funcion
+    no define ninguno de los dos, asi que no hay quien componga. Con un `Runnable` a cualquier lado, `Runnable.__or__` (o
+    `__ror__`) convierte la funcion con `coerce_to_runnable` y arma el `RunnableSequence`.
+    </details>
+
+12. Tenes que producir un resumen, los temas y el tono de un texto, y un informe que los junte. Como lo armas, cuantas
+    llamadas al modelo hace y que pasa si una rama falla?
+    <details><summary>Respuesta</summary>
+
+    `RunnableParallel(resumen=..., temas=..., tono=...) | plantilla_informe | modelo | StrOutputParser()`. Son 4 llamadas (3 en
+    paralelo y 1 final); el paralelo baja la latencia, no el costo. Si una rama lanza una excepcion, `invoke` la propaga y no hay
+    informe: se protege cada rama con `with_retry` o `with_fallbacks`. Las variables de la plantilla final tienen que coincidir
+    con las claves del paralelo.
+    </details>
+
+13. Tu cadena con `stream` imprime todo el texto de golpe al final, aunque el modelo genera de a trozos. Que revisas?
+    <details><summary>Respuesta</summary>
+
+    Si hay un paso intermedio que necesita la entrada completa, tipicamente una `RunnableLambda` comun despues del modelo: corta
+    el streaming. Se arregla con una funcion generador que recibe un iterador de trozos, o moviendo ese paso al final, despues
+    de consumir el stream. Tambien puede ser que el modelo falso o el proveedor entregue todo en un unico trozo.
+    </details>
+
+14. Que tres senales indican que una cadena LCEL ya necesita LangGraph, y que dos senales indican que no?
+    <details><summary>Respuesta</summary>
+
+    Si: hay que repetir hasta cumplir una condicion (ciclo), varios pasos comparten y modifican un estado, o hay que pausar y
+    retomar o persistir entre ejecuciones. No: el orden de los pasos es siempre el mismo, o las ramas son independientes
+    (`RunnableParallel`) o el ruteo es de un solo nivel (una funcion que devuelve la cadena). Es criterio propio, apoyado en
+    que la doc de LangGraph lo presenta como orquestacion de bajo nivel para flujos con estado.
     </details>
 
 ## M1 · Elegir la tecnica de prompting segun la tarea
@@ -3127,6 +3679,19 @@ el paper de [MMR para ejemplos (arXiv 2211.13892)](https://arxiv.org/abs/2211.13
 ejecutable esta en [ejemplo 16](ejemplos/16_mensajes_selectores_parsers.py) (`MODEL=fake`, sin red). Lo que no se pudo
 confirmar va marcado "(sin verificar)".
 
+**Ampliacion.** Se suman: el [recorrido completo de una consulta](#como-se-arma-una-app-con-estas-piezas-recorrido-de-punta-a-punta),
+los [parametros del modelo](#parametros-del-modelo-con-init_chat_model), los
+[mensajes en la practica](#mensajes-en-la-practica-rol-del-sistema-conversacion-simulada-y-errores-tipicos), las
+[plantillas paso a paso](#plantillas-paso-a-paso-prompttemplate-chatprompttemplate-variables-y-huecos), los
+[selectores con embeddings reales](#selectores-de-ejemplos-con-embeddings-reales) y la
+[guia de parsers con un caso de texto a JSON validado](#guia-de-decision-de-parsers-y-caso-practico-de-texto-a-json-validado).
+Fuentes de esta ampliacion (HTTP 200 el 16/12/2026): [parametros de Ollama](https://docs.ollama.com/modelfile),
+[integraciones de embeddings](https://docs.langchain.com/oss/python/integrations/text_embedding), las paginas de
+[models](https://docs.langchain.com/oss/python/langchain/models) y [tools](https://docs.langchain.com/oss/python/langchain/tools),
+y el codigo instalado en `.venv`. Todo el codigo nuevo se corrio con `MODEL=fake` salvo lo que se marca como no probado (embeddings
+de Ollama y el efecto de cada parametro sobre un modelo real). Ejemplo integrador:
+[`ejemplos/18_app_completa_langchain.py`](ejemplos/18_app_completa_langchain.py).
+
 ### Resumen de la leccion
 
 - **Dos familias de modelo.** El modelo de lenguaje "de texto" recibe un `str` y devuelve un `str`; el chat model recibe una
@@ -3142,6 +3707,82 @@ confirmar va marcado "(sin verificar)".
   un esquema es otra cosa y no todos los parsers lo hacen.
 - **Los parsers no son intercambiables:** JSON y XML devuelven `dict`, CSV una lista de strings, y el de pandas no crea una
   tabla: interpreta consultas sobre un DataFrame que le pasas.
+
+### Como se arma una app con estas piezas (recorrido de punta a punta)
+
+**Idea intuitiva.** Una app con un modelo de lenguaje es una linea de montaje de cinco puestos. El **modelo** es el que
+"sabe escribir", pero solo recibe y devuelve texto; el resto de las piezas lo rodean para que ese texto sea util:
+
+| Pieza | Que hace en la app | Entra | Sale |
+|---|---|---|---|
+| Mensaje de sistema | Fija el rol y las reglas (siempre iguales) | texto fijo | un `SystemMessage` |
+| Ejemplos (few-shot) | Muestran el formato y el criterio con casos resueltos | pares entrada/salida | mensajes `human`/`ai` |
+| Plantilla | Junta todo lo anterior mas los datos de **esta** consulta | un `dict` con las variables | un `ChatPromptValue` (lista de mensajes) |
+| Modelo | Genera la respuesta | los mensajes | un `AIMessage` con texto |
+| Parser | Convierte ese texto en un dato que el programa pueda usar | el `AIMessage` | un `dict`, una lista, un objeto |
+
+Sin la plantilla, cada consulta obligaria a armar el prompt a mano; sin el parser, el programa tendria que leer texto libre
+("Claro! Te sugiero...") para sacar el dato. El orden importa: cada pieza solo conoce la salida de la anterior.
+
+**Una consulta de punta a punta.** Un asistente de cocina que recibe ingredientes y devuelve un plato y su tiempo. Abajo se
+llama a cada pieza **por separado** para ver el valor real despues de cada paso, y al final se las une con `|` (hace
+exactamente lo mismo). El modelo es el falso del repo (devuelve un texto JSON guionado, como lo haria uno real):
+
+```python
+import json
+
+from langchain_core.messages import AIMessage
+from langchain_core.output_parsers import JsonOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from modelo import obtener_modelo
+
+# Pieza 1: la plantilla. Mensaje de sistema (reglas fijas), un ejemplo (human/ai) y la pregunta con variables.
+plantilla = ChatPromptTemplate.from_messages([
+    ("system", "Eres un asistente de cocina. Responde SOLO con un objeto JSON con las claves 'plato' y 'minutos'."),
+    ("human", "Ingredientes: huevos, papas"),
+    ("ai", '{{"plato": "tortilla de papas", "minutos": 30}}'),       # las llaves se duplican: son texto literal
+    ("human", "Ingredientes: {ingredientes}"),
+])
+# Pieza 2: el modelo (aca, un modelo falso que devuelve un texto JSON, como lo haria uno real)
+llm = obtener_modelo(respuestas_fake=['{"plato": "arroz con pollo", "minutos": 45}'])
+# Pieza 3: el parser
+parser = JsonOutputParser()
+
+entrada = {"ingredientes": "arroz, pollo"}
+print("1) entrada             :", entrada)
+
+prompt_value = plantilla.invoke(entrada)
+print("2) tras la plantilla   :", type(prompt_value).__name__, [(m.type, m.content) for m in prompt_value.to_messages()])
+
+respuesta = llm.invoke(prompt_value)
+print("3) tras el modelo      :", type(respuesta).__name__, repr(respuesta.content))
+
+resultado = parser.invoke(respuesta)
+print("4) tras el parser      :", type(resultado).__name__, resultado)
+
+# Las mismas tres piezas, unidas con | : hace exactamente los pasos 2, 3 y 4
+cadena = plantilla | obtener_modelo(respuestas_fake=['{"plato": "arroz con pollo", "minutos": 45}']) | parser
+print("5) con la cadena       :", cadena.invoke(entrada))
+
+# La app usa el dict como cualquier dato de Python
+print(f"Hoy: {resultado['plato']} ({resultado['minutos']} min)")
+```
+
+Salida, paso por paso:
+
+1. Entrada: `{'ingredientes': 'arroz, pollo'}`, un `dict` comun.
+2. Despues de la plantilla: un `ChatPromptValue` con **cuatro** mensajes: `system` (el rol), `human` + `ai` (el ejemplo) y el
+   `human` nuevo (`Ingredientes: arroz, pollo`). Ahi se ve que el ejemplo viaja **dentro** del prompt, en cada llamada, y que
+   las llaves duplicadas del JSON de ejemplo (`{{...}}`) llegan como llaves simples.
+3. Despues del modelo: un `AIMessage` cuyo `.content` es el **texto** `'{"plato": "arroz con pollo", "minutos": 45}'`. Todavia es
+   un `str`, no un dict: el modelo solo produce texto.
+4. Despues del parser: un `dict` de verdad, `{'plato': 'arroz con pollo', 'minutos': 45}`, y recien ahora el programa puede hacer
+   `resultado['minutos']`.
+5. La cadena `plantilla | modelo | parser` devuelve lo mismo que los pasos 2 a 4 hechos a mano; el `|` solo evita escribir esas
+   tres llamadas encadenadas ([pipe desde cero](#el-pipe-desde-cero-como-lo-resuelve-python)).
+
+Lo que este recorrido **no** garantiza: con un modelo real, el paso 3 puede devolver texto que el parser del paso 4 no entienda
+(prosa antes del JSON, una llave sin cerrar). Que hacer en ese caso esta en [la guia de parsers](#guia-de-decision-de-parsers-y-caso-practico-de-texto-a-json-validado).
 
 ### Modelo de lenguaje (texto) vs chat model
 
@@ -3164,6 +3805,69 @@ from modelo import obtener_modelo   # el helper de ejemplos/
 FakeListLLM(responses=["Madrid"]).invoke("Capital de Espana:")        # 'Madrid'  (str)
 obtener_modelo(respuestas_fake=["Madrid"]).invoke("Capital de Espana?")   # AIMessage(content='Madrid', ...)
 ```
+
+### Parametros del modelo con `init_chat_model`
+
+**Idea intuitiva.** El mismo modelo con los mismos mensajes puede dar respuestas distintas segun como se lo configure. Estos
+parametros no cambian lo que el modelo "sabe": cambian **como elige** cada palabra (azar), **cuanto puede escribir** y **cuanto
+se lo espera**. Se pasan como argumentos a `init_chat_model` y se guardan en el objeto del modelo
+([models](https://docs.langchain.com/oss/python/langchain/models) lista los estandar: `temperature`, `max_tokens`, `timeout` y
+`max_retries`; `top_p` y `stop` son propios de cada proveedor, y se comprobaron en el codigo de `ChatOpenAI` y `ChatOllama`).
+
+| Parametro | Que hace | Cuando tocarlo |
+|---|---|---|
+| `temperature` | Cuanto azar hay al elegir el siguiente token: bajo = respuestas mas previsibles; alto = mas variadas (doc de models) | **0 o casi 0** para extraer datos, clasificar y todo lo que tenga que repetirse; mas alto (0.7 o mas) para redactar o generar ideas. Ojo: 0 no garantiza texto identico en cada llamada |
+| `max_tokens` | Tope de tokens de la **respuesta** (no del prompt) | Para acotar costo y largo; si es muy bajo la respuesta se corta a mitad de frase (y un JSON cortado no parsea) |
+| `top_p` | Muestrea solo entre los tokens mas probables hasta sumar probabilidad P (muestreo por nucleo; el [lab](#parametros-de-generacion-de-watsonx) lo explica con los valores de watsonx) | Casi nunca. Criterio propio: ajustar `temperature` **o** `top_p`, no los dos a la vez, para saber cual produjo el cambio |
+| `stop` | Lista de cadenas que cortan la generacion apenas aparecen | Cuando se usa un delimitador (por ejemplo `FIN`) o para evitar que el modelo siga inventando turnos de dialogo |
+| `timeout` | Segundos maximos de espera de una respuesta antes de cancelar el pedido | Siempre en produccion: sin tope, una llamada colgada deja colgada a la app |
+| `max_retries` | Cuantas veces reintentar ante errores de red, 429 y 5xx, con espera exponencial; los errores 401 y 404 no se reintentan (doc de models; el valor por defecto que indica es 6) | Subirlo en redes inestables; bajarlo si preferis fallar rapido y manejar el error vos |
+
+Se construyen los modelos (sin llamarlos) para ver como quedan los parametros. Los **nombres cambian segun el proveedor**, y eso
+trae una trampa verificada:
+
+```python
+import os
+
+from langchain.chat_models import init_chat_model
+
+# Solo se CONSTRUYEN los modelos para ver como quedan los parametros; no se hace ninguna llamada.
+os.environ.setdefault("OPENAI_API_KEY", "clave-de-prueba-no-valida")      # el cliente de OpenAI exige que exista una clave
+
+openai = init_chat_model("openai:gpt-4o-mini", temperature=0, max_tokens=300, top_p=0.9,
+                         stop=["FIN"], timeout=20, max_retries=2)
+print(type(openai).__name__, openai.temperature, openai.max_tokens, openai.top_p, openai.stop,
+      openai.request_timeout, openai.max_retries)
+
+# En Ollama los nombres cambian: el tope de salida es num_predict y el timeout va dentro de client_kwargs
+ollama = init_chat_model("ollama:llama3.2", temperature=0, num_predict=300, top_p=0.9, stop=["FIN"],
+                         client_kwargs={"timeout": 20})
+print(type(ollama).__name__, ollama.temperature, ollama.num_predict, ollama.top_p, ollama.stop, ollama.client_kwargs)
+
+# Un nombre que esa clase no conoce se IGNORA sin avisar: aca max_tokens no hace nada en Ollama
+ignorado = init_chat_model("ollama:llama3.2", max_tokens=10)
+print("max_tokens en Ollama ->", ignorado.num_predict)                   # None
+
+# Para cambiar un parametro en una sola llamada, sin crear otro modelo: bind
+corto = openai.bind(max_tokens=50)
+print(corto.kwargs)                                                      # {'max_tokens': 50}
+```
+
+Salida: `ChatOpenAI 0.0 300 0.9 ['FIN'] 20.0 2`, `ChatOllama 0.0 300 0.9 ['FIN'] {'timeout': 20}`, `max_tokens en Ollama -> None` y
+`{'max_tokens': 50}`. Lo que ensena:
+
+- **Un parametro que la clase no conoce se ignora en silencio.** `ChatOllama` no tiene `max_tokens` (su tope es `num_predict`;
+  ver [las opciones de Ollama](https://docs.ollama.com/modelfile)) ni `timeout` (va en `client_kwargs`): pasarlos por el
+  nombre equivocado no da error y no hace nada. Conviene comprobar el atributo (`modelo.num_predict`) la primera vez.
+- **`bind(...)`** fija un parametro solo para esa variante del modelo, sin tocar el original: util para una llamada puntual con
+  `max_tokens` menor.
+- **`modelo.py` del repo** lee `MODEL` y `TEMPERATURE` (por defecto 0) y llama a `init_chat_model`; para sumar otros
+  parametros se agregan ahi.
+- **Valores por defecto de cada proveedor** (por ejemplo, Ollama usa `temperature` 0.8 si no se le dice nada, segun su doc) son
+  distintos; fijar `temperature` explicitamente evita sorpresas al cambiar de proveedor.
+- **Este bloque solo construye los modelos:** no se hizo ninguna llamada real. Lo que hace cada parametro sobre las respuestas
+  de un modelo real (que tan "creativo" resulta 0.7, donde corta `stop`) no se pudo observar aca; la descripcion sale de las
+  docs citadas. Los rangos y defaults de watsonx estan en el [lab](#parametros-de-generacion-de-watsonx).
 
 ### Tipos de mensaje
 
@@ -3215,6 +3919,114 @@ Salida: `tool 12 unidades de A-100 | Quedan 12 unidades de A-100.`, en la secuen
 mensajes: la secuencia esta guionada, asi que el ejemplo muestra la mecanica del protocolo, no una decision real del modelo.
 El bucle de varios pasos lo automatiza `create_agent` ([ejemplo 05](ejemplos/05_tools_agent.py)).
 
+### Mensajes en la practica: rol del sistema, conversacion simulada y errores tipicos
+
+**El mensaje de sistema cambia el comportamiento.** Es la primera instruccion de la conversacion y fija quien es el asistente,
+que puede hacer y como responde; el modelo lo trata como el marco de todo lo que sigue (criterio propio: un buen mensaje de
+sistema nombra el **rol**, el **alcance** ("solo respondes sobre pedidos, envios y devoluciones"), el **formato** ("maximo
+2 oraciones") y que hacer ante lo que **no** sabe ("pide el numero de pedido, no lo inventes")). Sin esos limites, un
+asistente de soporte contesta cualquier cosa; con ellos, conviene probar preguntas fuera de tema para ver si los respeta,
+porque un mensaje de sistema orienta pero no es una barrera de seguridad (las instrucciones del usuario pueden contradecirlo).
+
+**Una conversacion previa simulada guia la respuesta.** Si antes del mensaje real se agregan pares `human` / `ai` inventados,
+el modelo los lee como si ya hubieran ocurrido y tiende a seguir el mismo patron: es few-shot en formato chat (ver
+[L4](#langchain-plantillas-y-few-shot-en-codigo)). Sirve para fijar tono, formato y criterios (que rechazar, cuando pedir un
+dato). El codigo de abajo arma las dos cosas y muestra los mensajes que recibiria el modelo; **lo que el modelo hace con ellos
+depende del modelo y no se puede observar con `MODEL=fake`**:
+
+```python
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, convert_to_messages
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from modelo import obtener_modelo
+
+# --- Tres formas de escribir los mismos mensajes: tuplas, dicts (formato OpenAI) y objetos ---
+como_tuplas = [("system", "Eres un tutor."), ("human", "Hola"), ("ai", "Hola, en que te ayudo?"), ("human", "Que es un token?")]
+como_dicts = [{"role": "system", "content": "Eres un tutor."}, {"role": "user", "content": "Hola"},
+              {"role": "assistant", "content": "Hola, en que te ayudo?"}, {"role": "user", "content": "Que es un token?"}]
+como_objetos = [SystemMessage("Eres un tutor."), HumanMessage("Hola"), AIMessage("Hola, en que te ayudo?"), HumanMessage("Que es un token?")]
+tipos = [[m.type for m in convert_to_messages(lista)] for lista in (como_tuplas, como_dicts, como_objetos)]
+print(tipos[0] == tipos[1] == tipos[2], tipos[0])          # True ['system', 'human', 'ai', 'human']
+
+llm = obtener_modelo(respuestas_fake=["Un token es un trozo de texto."])
+print(llm.invoke(como_tuplas).content)                      # el modelo acepta cualquiera de las tres listas
+
+# --- Un mensaje de sistema con rol y limites + una conversacion previa simulada (few-shot en formato chat) ---
+SISTEMA = ("Eres un asistente de soporte de una tienda de bicicletas. "
+           "Solo respondes sobre pedidos, envios y devoluciones; si preguntan otra cosa, di que no puedes ayudar con eso. "
+           "Responde en maximo 2 oraciones y no inventes datos: si falta el numero de pedido, pidelo.")
+
+prompt = ChatPromptTemplate.from_messages([
+    ("system", SISTEMA),
+    ("human", "Cuanto cuesta una bicicleta rodado 29?"),                 # par simulado 1: fuera de tema -> se rechaza
+    ("ai", "No puedo ayudar con eso. Puedo ayudarte con pedidos, envios y devoluciones."),
+    ("human", "Donde esta mi pedido?"),                                  # par simulado 2: falta el dato -> lo pide
+    ("ai", "Con gusto lo reviso. Me pasas el numero de pedido?"),
+    ("human", "{pregunta}"),
+])
+mensajes = prompt.invoke({"pregunta": "Quiero devolver el casco, pedido 5521."}).to_messages()
+print(len(mensajes), [m.type for m in mensajes])           # 6 ['system', 'human', 'ai', 'human', 'ai', 'human']
+```
+
+Salida: `True ['system', 'human', 'ai', 'human']` (las tres formas de escribir mensajes son equivalentes), la respuesta
+guionada `Un token es un trozo de texto.` y `6 ['system', 'human', 'ai', 'human', 'ai', 'human']`: el modelo recibiria el
+rol, dos intercambios de ejemplo (uno que rechaza un tema ajeno y otro que pide el dato que falta) y la pregunta real.
+
+**Tres formas de escribir lo mismo.** Tuplas `("human", "...")` (las mas cortas, comunes en plantillas), dicts
+`{"role": "user", "content": "..."}` (el formato de los proveedores al estilo OpenAI) y objetos `HumanMessage(...)` (los
+mas explicitos; ademas permiten metadatos). Un chat model acepta cualquiera de las tres, y `convert_to_messages` las lleva a
+objetos. Los nombres de rol validos al convertir: `human`/`user`, `ai`/`assistant`, `system` (y `tool`, `function`,
+`developer` en `convert_to_messages`).
+
+**Errores tipicos** (los de LangChain se comprobaron; los de proveedor son una regla de cada API, no de LangChain):
+
+```python
+from langchain_core.messages import SystemMessage, convert_to_messages
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+
+# Error 1: un rol que no existe (escribir "sistema" o "humano" en vez de "system" o "human")
+try:
+    ChatPromptTemplate.from_messages([("sistema", "Eres un tutor."), ("human", "{q}")])
+except ValueError as e:
+    print("1)", e)
+
+# Error 2: el hueco del historial no recibio una lista de mensajes (recibio un str)
+con_historial = ChatPromptTemplate.from_messages([("system", "S"), MessagesPlaceholder("historial"), ("human", "{q}")])
+try:
+    con_historial.invoke({"q": "hola", "historial": "texto suelto"})
+except ValueError as e:
+    print("2)", e)
+
+# Error 3: el hueco del historial es obligatorio por defecto; sin esa clave falla (con optional=True se omite)
+try:
+    con_historial.invoke({"q": "hola"})
+except KeyError as e:
+    print("3) KeyError:", e)
+
+# Error 4: un SystemMessage ya armado NO se trata como plantilla: las {llaves} quedan literales
+fijo = ChatPromptTemplate.from_messages([SystemMessage("Hablas con {nombre}"), ("human", "{q}")])
+print("4)", fijo.invoke({"q": "hola"}).to_messages()[0].content)    # Hablas con {nombre}  (y no pide la variable 'nombre')
+
+# Error 5: un dict con un rol invalido, al convertirlo a mensajes
+try:
+    convert_to_messages([{"role": "robot", "content": "hola"}])
+except ValueError as e:
+    print("5)", str(e).splitlines()[0])
+```
+
+Salida: `1) Unexpected message type: sistema. Use one of 'human', 'user', 'ai', 'assistant', or 'system'.`, `2) variable
+historial should be a list of base messages, got texto suelto of type <class 'str'>`, `3) KeyError: ...` (falta `historial`),
+`4) Hablas con {nombre}` y `5) Unexpected message type: 'robot'. Use one of ...`.
+
+| Error | Sintoma | Arreglo |
+|---|---|---|
+| Rol mal escrito (`sistema`, `humano`) | `ValueError: Unexpected message type` al construir la plantilla | Usar `system`, `human`, `ai` (o `user`, `assistant`) |
+| Pasar un `str` donde va una lista de mensajes (`MessagesPlaceholder`) | `ValueError: variable historial should be a list of base messages` | Pasar una lista de mensajes o de tuplas |
+| Olvidar la variable del historial | `KeyError` que nombra la variable | Pasar `[]` la primera vez, o declarar `MessagesPlaceholder("historial", optional=True)` |
+| `SystemMessage("... {x}")` ya armado | No pide `x` y las llaves quedan literales | Para variables, usar la tupla `("system", "... {x}")` |
+| Guardar la pregunta pero **no** la respuesta en el historial | El modelo "olvida" lo que dijo; los turnos siguientes quedan incoherentes | Agregar siempre el par `human` + `ai` despues de cada turno (ver [memoria](#memoria-paso-a-paso-que-ve-el-modelo-en-cada-turno)) |
+| Orden raro (varios `human` seguidos, `system` al medio, un `ai` al final) | LangChain no lo valida: lo decide el proveedor, y algunos exigen alternancia o rechazan un `ai` final (sin verificar proveedor por proveedor) | Mantener `system` primero y alternar `human` / `ai`, terminando en `human` |
+| `ToolMessage` sin el `AIMessage` con `tool_calls` que lo origino | La doc de tools indica que cada llamada pedida necesita su `ToolMessage` y que `ToolNode` lanza `ValueError` si falta ([tools](https://docs.langchain.com/oss/python/langchain/tools)) | Respetar la secuencia `ai(tool_calls)` -> `tool` ([ciclo completo](#tipos-de-mensaje)) |
+
 ### Prompt templates: lo que aporta esta leccion
 
 La mecanica esta en [L4](#langchain-plantillas-y-few-shot-en-codigo). Lo que conviene fijar aca:
@@ -3224,6 +4036,80 @@ La mecanica esta en [L4](#langchain-plantillas-y-few-shot-en-codigo). Lo que con
 - **La plantilla no ejecuta nada ni valida la salida:** solo reemplaza variables y arma la entrada.
 - **`MessagesPlaceholder("historial")`** reserva un hueco para insertar una lista de mensajes ya hechos (por ejemplo, el
   historial de la conversacion o los pares de ejemplos).
+
+### Plantillas paso a paso: `PromptTemplate`, `ChatPromptTemplate`, variables y huecos
+
+**Idea intuitiva.** Una plantilla es una frase con huecos marcados con `{llaves}`. Cada vez que se usa, se le da un dict con
+los valores y devuelve el texto (o los mensajes) con los huecos llenos. La ventaja sobre un f-string es que la plantilla es
+un objeto: sabe que variables necesita, se puede inspeccionar, falla con un mensaje claro si falta una y se encaja en una
+cadena. Siete pasos, todo ejecutable sin modelo:
+
+```python
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder, PromptTemplate
+
+# 1) PromptTemplate: una plantilla de TEXTO. Entra un dict, sale un str (o un StringPromptValue)
+p = PromptTemplate.from_template("Explica {tema} para {publico}.")
+print(p.input_variables)                                          # ['publico', 'tema']  (las detecta solo)
+print(p.format(tema="un token", publico="un chico"))              # Explica un token para un chico.
+print(repr(p.invoke({"tema": "un token", "publico": "un chico"})))  # StringPromptValue(text='Explica un token para un chico.')
+
+# 2) ChatPromptTemplate: una plantilla de MENSAJES. Entra un dict, sale un ChatPromptValue con una lista de mensajes
+c = ChatPromptTemplate.from_messages([("system", "Eres un tutor de {materia}."), ("human", "{pregunta}")])
+print(c.input_variables)                                          # ['materia', 'pregunta']
+print([(m.type, m.content) for m in c.invoke({"materia": "historia", "pregunta": "Quien fue San Martin?"}).to_messages()])
+
+# 3) Variable faltante: KeyError que dice cual falta y como escaparla si era texto literal
+try:
+    p.invoke({"tema": "un token"})
+except KeyError as e:
+    print("falta ->", str(e).split("Expected")[0].strip().strip('"'))
+
+# 4) Variable de mas: se ignora sin error
+print(p.invoke({"tema": "un token", "publico": "un chico", "sobra": 1}).to_string())
+
+# 5) partial: fijar una variable de antemano (valor fijo o una funcion que se evalua en cada uso)
+con_publico = p.partial(publico="un chico")
+print(con_publico.input_variables, "->", con_publico.format(tema="la nube"))
+con_fecha = PromptTemplate.from_template("Hoy es {fecha}. {pregunta}", partial_variables={"fecha": lambda: "16/12/2026"})
+print(con_fecha.format(pregunta="Que dia es?"))                   # Hoy es 16/12/2026. Que dia es?
+
+# 6) Llaves literales: se duplican. Sin duplicarlas, LangChain las toma por una variable
+json_literal = PromptTemplate.from_template('Responde con {{"ok": true}} o {{"ok": false}} sobre {tema}.')
+print(json_literal.format(tema="el clima"))                       # Responde con {"ok": true} o {"ok": false} sobre el clima.
+try:
+    PromptTemplate.from_template('Responde con {"ok": true} sobre {tema}.').format(tema="x")
+except KeyError as e:
+    print("sin duplicar -> KeyError:", e)
+
+# 7) MessagesPlaceholder: un hueco para una LISTA de mensajes (historial, ejemplos). optional=True lo deja vacio si no llega
+conv = ChatPromptTemplate.from_messages([("system", "Eres breve."), MessagesPlaceholder("historial", optional=True), ("human", "{q}")])
+print(len(conv.invoke({"q": "hola"}).to_messages()))                                          # 2
+historial = [("human", "Me llamo Ana"), ("ai", "Hola Ana")]
+print(len(conv.invoke({"q": "Como me llamo?", "historial": historial}).to_messages()))        # 4
+```
+
+Salida, en orden: `['publico', 'tema']`, `Explica un token para un chico.`,
+`StringPromptValue(text='Explica un token para un chico.')`, `['materia', 'pregunta']`, la lista `[('system', 'Eres un tutor de
+historia.'), ('human', 'Quien fue San Martin?')]`, `falta -> Input to PromptTemplate is missing variables {'publico'}.`, la
+frase sin cambios (la variable de mas se ignoro), `['tema'] -> Explica la nube para un chico.`, `Hoy es 16/12/2026. Que dia
+es?`, `Responde con {"ok": true} o {"ok": false} sobre el clima.`, `sin duplicar -> KeyError: '"ok"'` y `2` / `4`.
+
+- **`PromptTemplate` vs `ChatPromptTemplate`.** La primera produce **un texto** (`StringPromptValue`): sirve para un modelo
+  de texto o cuando todo va en un solo mensaje. La segunda produce **una lista de mensajes con roles**
+  (`ChatPromptValue`) y es la que consume un chat model. Un `ChatPromptTemplate.from_template("...")` crea una plantilla de
+  un solo mensaje `human`.
+- **Variables.** Se detectan solas (`input_variables`, ordenadas alfabeticamente). Una **faltante** da `KeyError` con el nombre
+  de la variable y la pista de duplicar las llaves; una **sobrante** no da error (se ignora), asi que un nombre mal escrito
+  en el dict se detecta por la variable que falta, no por la que sobra.
+- **`partial`** fija variables de antemano. Se puede con un valor (`p.partial(publico="un chico")`) o con una **funcion** que se
+  evalua en cada uso (`partial_variables={"fecha": lambda: ...}`): la forma de meter la fecha de hoy sin pasarla cada vez. Es lo que
+  hace el [ejemplo 04](ejemplos/04_json_output_parser.py) con las instrucciones de formato del parser.
+- **Llaves literales.** Todo lo que este entre `{...}` es una variable. Para escribir una llave de verdad (un JSON de ejemplo)
+  se **duplican**: `{{"ok": true}}`. Si no, Python-format intenta resolver `"ok"` como variable y falla. Los valores que se pasan en
+  el dict **no** se vuelven a interpretar: un valor con llaves, como las instrucciones de formato de un parser, se puede inyectar sin
+  duplicarlas.
+- **`MessagesPlaceholder`** reserva un hueco para una **lista** de mensajes (historial, ejemplos ya armados). Es obligatorio
+  salvo `optional=True`; acepta tuplas y objetos. Con el historial vacio la plantilla da 2 mensajes y con dos intercambios previos, 4.
 
 ### Example selectors
 
@@ -3277,6 +4163,81 @@ entra. El de similitud, con los embeddings falsos del ejemplo, devolvio `luminos
 sale de vectores pseudoaleatorios por texto, no del significado. Con embeddings reales (ver [ejemplo 11](ejemplos/11_qa_rag_minimo.py))
 entrarian los mas parecidos en sentido. Es el mismo mecanismo de [Tuning vs enviar contexto](#tuning-vs-enviar-contexto-caso-llamadas-de-clientes)
 (el ejemplo 08 lo hace a mano con similitud por palabras).
+
+### Selectores de ejemplos con embeddings reales
+
+**Que cambia respecto del falso.** Un *embedding* convierte un texto en un vector de numeros; textos parecidos en significado
+dan vectores cercanos. `SemanticSimilarityExampleSelector` embebe cada ejemplo **una vez al construirse**, embebe la entrada
+**en cada llamada** y devuelve los `k` ejemplos cuyo vector esta mas cerca. Con `DeterministicFakeEmbedding` los vectores
+salen de un hash del texto: el codigo corre igual, pero "cerca" no significa "parecido" (por eso en
+[Example selectors](#example-selectors) para "feliz" entro "luminoso y soleado"). Con un modelo de embeddings real, la misma
+linea de codigo elige ejemplos que **tratan de lo mismo**. Solo cambia de donde sale el objeto `embeddings`:
+
+```python
+import os
+
+from langchain_core.embeddings import DeterministicFakeEmbedding
+from langchain_core.example_selectors import MaxMarginalRelevanceExampleSelector, SemanticSimilarityExampleSelector
+from langchain_core.prompts import ChatPromptTemplate, FewShotChatMessagePromptTemplate
+from langchain_core.vectorstores import InMemoryVectorStore
+
+EJEMPLOS = [
+    {"entrada": "Mi paquete no llego todavia", "salida": "envio"},
+    {"entrada": "El correo dice entregado pero no tengo nada", "salida": "envio"},
+    {"entrada": "Quiero devolver el producto, vino roto", "salida": "devolucion"},
+    {"entrada": "Como pido el reembolso de mi compra?", "salida": "devolucion"},
+    {"entrada": "Me cobraron dos veces la misma factura", "salida": "facturacion"},
+    {"entrada": "Necesito la factura A de mi compra", "salida": "facturacion"},
+]
+
+
+def crear_embeddings():
+    """Con MODEL=fake, embeddings falsos (no semanticos). Si no, un modelo de embeddings real de Ollama."""
+    if os.getenv("MODEL") == "fake":
+        return DeterministicFakeEmbedding(size=64)
+    from langchain_ollama import OllamaEmbeddings               # requiere Ollama corriendo: `ollama pull nomic-embed-text`
+    return OllamaEmbeddings(model=os.getenv("EMBEDDINGS", "nomic-embed-text"))
+
+
+embeddings = crear_embeddings()
+selector = SemanticSimilarityExampleSelector.from_examples(
+    EJEMPLOS, embeddings, InMemoryVectorStore, k=2,
+    input_keys=["entrada"],           # se embebe SOLO la entrada; si no, tambien entra la etiqueta ('envio') en el vector
+)
+for ej in selector.select_examples({"entrada": "Todavia no recibi mi pedido"}):
+    print(ej["salida"], "<-", ej["entrada"])
+
+ejemplo_chat = ChatPromptTemplate.from_messages([("human", "{entrada}"), ("ai", "{salida}")])
+few_shot = FewShotChatMessagePromptTemplate(example_selector=selector, example_prompt=ejemplo_chat, input_variables=["entrada"])
+prompt = ChatPromptTemplate.from_messages([("system", "Clasifica el mensaje: envio, devolucion o facturacion."), few_shot, ("human", "{entrada}")])
+print(len(prompt.invoke({"entrada": "Todavia no recibi mi pedido"}).to_messages()), "mensajes en el prompt")   # 1 + 2*2 + 1 = 6
+
+diverso = MaxMarginalRelevanceExampleSelector.from_examples(EJEMPLOS, embeddings, InMemoryVectorStore, k=2, fetch_k=4,
+                                                            input_keys=["entrada"])
+print([ej["salida"] for ej in diverso.select_examples({"entrada": "Todavia no recibi mi pedido"})])
+```
+
+Con `MODEL=fake` se ejecuta la rama falsa y el resultado es arbitrario: la corrida del repo dio
+`devolucion <- Como pido el reembolso de mi compra?` y `envio <- Mi paquete no llego todavia`, `6 mensajes en el prompt` y
+`['devolucion', 'envio']`; que salga una devolucion para una pregunta de envios muestra que no es semantico. **La rama de
+Ollama (`OllamaEmbeddings`) no se pudo correr aca** (no hay Ollama instalado): con un modelo de embeddings real, lo esperado
+es que para "Todavia no recibi mi pedido" entren los dos ejemplos de `envio` (sin verificar). Otros proveedores cambian solo
+la clase (`OpenAIEmbeddings` en `langchain-openai`, ya instalado, con `OPENAI_API_KEY`); las demas integraciones estan en la
+[lista oficial](https://docs.langchain.com/oss/python/integrations/text_embedding).
+
+Que cambia en la practica al pasar a embeddings reales:
+
+- **Costo y latencia.** `from_examples` hace una llamada de embeddings por ejemplo al construir (con 200 ejemplos, 200
+  llamadas, o una por lote segun el proveedor), y cada consulta suma una. Se construye **una vez** al arrancar la app,
+  no por pedido.
+- **Mismo modelo en las dos puntas.** Ejemplos y consulta se embeben con el mismo modelo; si se cambia el modelo hay que
+  reconstruir el indice (los vectores de modelos distintos no son comparables).
+- **`input_keys=["entrada"]`** hace que solo se embeba el texto de la entrada. Sin eso se embeben **todos** los campos del
+  ejemplo, incluida la etiqueta (`envio`), que distorsiona la busqueda (comprobado en `semantic_similarity.py`, `_example_to_text`).
+- **`k` y MMR.** Con `k=2` entran 2 ejemplos; el selector MMR (`fetch_k=4` candidatos) prefiere ejemplos parecidos **y** distintos
+  entre si, util cuando los mas cercanos son casi repetidos.
+- **Un vector store persistente** (en lugar de `InMemoryVectorStore`) evita recalcular los embeddings en cada arranque; ver
+  el curso de bases vectoriales.
 
 ### Output parsers: que devuelve cada uno
 
@@ -3388,6 +4349,109 @@ En el ejemplo la estrategia es tool calling guionada con `MODEL=fake`: muestra l
 [ejemplo 15](ejemplos/15_resumen_map_reduce.py)). La doc presenta la salida estructurada nativa del proveedor como la opcion de mayor fiabilidad ("Use it when available"); el
 parser queda para modelos sin soporte o para formatos no JSON (XML, listas), criterio propio.
 
+### Guia de decision de parsers y caso practico de texto a JSON validado
+
+**Que parser usar** (criterio propio, apoyado en la tabla de [que devuelve cada uno](#output-parsers-que-devuelve-cada-uno)):
+
+| Necesito... | Usar | Por que |
+|---|---|---|
+| Texto limpio para mostrar o encadenar | `StrOutputParser` | Es lo unico que hace falta: saca el `str` del `AIMessage` |
+| Un dict flexible y **no** me importa validar campos | `JsonOutputParser` | Tolera el bloque ```` ```json ````; no valida; streamea JSON parcial |
+| Un objeto con campos y tipos **garantizados** (o un error claro) | `PydanticOutputParser` | Parsea y valida; el error dice que campo fallo |
+| Que el **proveedor** fuerce el esquema (si el modelo lo soporta) | `with_structured_output(Esquema)` | La doc lo presenta como la opcion mas fiable donde existe (ver [parsear no es validar](#parsear-no-es-validar)) |
+| Una lista simple de elementos | `CommaSeparatedListOutputParser` | `list[str]`; no sirve si un elemento tiene comas |
+| Un formato con etiquetas anidadas | `XMLOutputParser` | `dict` anidado; valores `str` |
+| Una consulta sobre una tabla ya cargada | `PandasDataFrameOutputParser` | Es un interprete de consultas, no un conversor ([detalle](#output-parsers-que-devuelve-cada-uno)) |
+
+En la duda sobre texto a datos: `PydanticOutputParser` si el modelo no soporta salida nativa, `with_structured_output` si la
+soporta. Y siempre, **que el prompt describa el formato** (las instrucciones salen del esquema con
+`get_format_instructions()`): el parser no le explica nada al modelo, solo lee lo que devuelve.
+
+**Caso practico completo: de un mensaje de cliente a un `Ticket` validado, con reintento.** Pasos: (1) un esquema Pydantic
+dice que campos y valores son validos (`categoria` entre cuatro opciones, `urgencia` de 1 a 3); (2) las instrucciones de
+formato salen de ese esquema y van en el mensaje de sistema; (3) el modelo responde y el parser lo parsea **y** lo valida;
+(4) si falla, se le **devuelve el error** al modelo (su propia respuesta mas el motivo) y se vuelve a pedir; (5) tras un
+maximo de intentos se corta con un error claro, para no quedar en un bucle:
+
+```python
+from typing import Literal
+
+from langchain_core.exceptions import OutputParserException
+from langchain_core.messages import HumanMessage
+from langchain_core.output_parsers import PydanticOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from pydantic import BaseModel, Field
+from modelo import obtener_modelo
+
+
+class Ticket(BaseModel):
+    categoria: Literal["envio", "devolucion", "facturacion", "otro"] = Field(description="Tipo de consulta")
+    urgencia: int = Field(ge=1, le=3, description="1 = baja, 3 = alta")
+    resumen: str = Field(description="Una oracion con el problema")
+
+
+parser = PydanticOutputParser(pydantic_object=Ticket)
+prompt = ChatPromptTemplate.from_messages([
+    ("system", "Extrae un ticket del mensaje del cliente.\n{formato}\nResponde solo con el JSON, sin texto antes ni despues."),
+    ("human", "{mensaje}"),
+]).partial(formato=parser.get_format_instructions())          # las instrucciones salen del esquema, no se escriben a mano
+
+
+def extraer_ticket(mensaje, modelo, max_intentos=3):
+    """Pide el ticket; si no parsea o no valida, le devuelve el error al modelo y vuelve a pedir."""
+    mensajes = prompt.invoke({"mensaje": mensaje}).to_messages()
+    for intento in range(1, max_intentos + 1):
+        respuesta = modelo.invoke(mensajes)
+        try:
+            ticket = parser.invoke(respuesta)                 # parsea Y valida contra Ticket
+            print(f"  intento {intento}: valido")
+            return ticket
+        except OutputParserException as e:
+            motivo = " ".join(str(e).split())[:230]       # una sola linea, acotada
+            print(f"  intento {intento}: invalido -> {motivo}")
+            mensajes += [respuesta, HumanMessage(f"Tu respuesta no es valida: {motivo}\nDevuelve solo el JSON corregido.")]
+    raise ValueError(f"El modelo no devolvio un ticket valido en {max_intentos} intentos")
+
+
+guion = [
+    'Claro! Aqui esta el ticket: {"categoria": "envio", "urgencia": 2, "resumen": "Pedido demorado"}',   # 1) texto de mas
+    '{"categoria": "envio", "urgencia": 7, "resumen": "Pedido demorado"}',                                  # 2) urgencia fuera de rango
+    '{"categoria": "envio", "urgencia": 2, "resumen": "Pedido demorado"}',                                  # 3) correcto
+]
+ticket = extraer_ticket("Hace 10 dias que espero mi pedido!", obtener_modelo(respuestas_fake=guion))
+print(type(ticket).__name__, ticket)
+
+# Si el modelo nunca acierta, se corta con un error claro en vez de quedar en bucle
+try:
+    extraer_ticket("hola", obtener_modelo(respuestas_fake=["no se"]), max_intentos=2)
+except ValueError as e:
+    print("ValueError:", e)
+```
+
+Salida: el intento 1 falla con `Invalid json output: Claro! Aqui esta el ticket: {...}` (el modelo puso texto antes del
+JSON); el intento 2 falla con `Failed to parse Ticket from completion {...}. Got: 1 validation error for Ticket urgencia
+Input should be less than or equal to 3` (el JSON es valido pero `urgencia=7` no cumple el esquema); el intento 3 es valido y
+da `Ticket categoria='envio' urgencia=2 resumen='Pedido demorado'`. La segunda corrida (modelo que nunca acierta) termina en
+`ValueError: El modelo no devolvio un ticket valido en 2 intentos`.
+
+Que mirar y por que funciona:
+
+- **Dos clases de fallo distintas.** "No es JSON" (prosa, llaves sin cerrar) y "es JSON pero no cumple el esquema" (campo
+  faltante, valor fuera de rango). Las dos llegan como `OutputParserException` y las dos se corrigen con el mismo mecanismo.
+- **Por que se le devuelve el error.** El modelo ve su respuesta anterior y el motivo concreto, y suele corregir justo eso;
+  repetir el mismo pedido sin cambios tiende a dar el mismo error (criterio propio, sin medicion). Se acota el mensaje de
+  error (230 caracteres) para no inflar el prompt.
+- **Cada reintento cuesta una llamada** y suma contexto: el tope de intentos es parte del diseno. Con `temperature=0` el mismo
+  pedido repetido tiende a dar la misma respuesta, de modo que el reintento **con el error** (que cambia el prompt) es lo que
+  puede cambiar el resultado.
+- **Que hacer al agotar los intentos** es una decision de la aplicacion: lanzar un error (como arriba), usar un valor por
+  defecto (el [ejemplo 18](ejemplos/18_app_completa_langchain.py) devuelve un ticket generico) o derivar a una persona.
+- **Alternativas ya hechas.** `langchain-classic` trae `OutputFixingParser` y `RetryOutputParser` (se comprobo que se importan
+  desde `langchain_classic.output_parsers`); no se usan aca porque el bucle propio es corto, explicito y no depende del paquete
+  de legado (criterio propio; no se probaron).
+- **Con un modelo real.** El flujo es el mismo, pero lo que no se pudo observar aca es **con que frecuencia** un modelo
+  concreto falla el formato (sin verificar): se mide corriendo el caso con varios mensajes y contando los reintentos.
+
 ### Confusiones frecuentes
 
 | Idea comun | Version precisa |
@@ -3450,6 +4514,41 @@ parser queda para modelos sin soporte o para formatos no JSON (XML, listas), cri
    tabla se pide JSON o CSV y se construye en el codigo (`pd.DataFrame(...)`, `pd.read_csv`).
    </details>
 
+7. En `plantilla | modelo | JsonOutputParser()`, que tipo hay despues de cada pieza y por que el modelo no devuelve ya un
+   `dict`?
+   <details><summary>Respuesta</summary>
+
+   Plantilla: `ChatPromptValue` (lista de mensajes). Modelo: `AIMessage` cuyo `.content` es un **texto** (que tiene forma de JSON).
+   Parser: `dict`. El modelo solo genera texto; convertirlo en un dato de Python es trabajo del parser, y por eso el prompt tiene
+   que describirle al modelo el formato (`get_format_instructions()`).
+   </details>
+
+8. Pasas `max_tokens=100` a `init_chat_model("ollama:llama3.2", ...)` y las respuestas siguen largas. Que pasa?
+   <details><summary>Respuesta</summary>
+
+   `ChatOllama` no tiene un campo `max_tokens`: el parametro se ignora sin error. Su tope de salida se llama `num_predict`
+   (y el timeout va en `client_kwargs`). Conviene comprobar el atributo (`modelo.num_predict`) la primera vez que se cambia
+   de proveedor.
+   </details>
+
+9. Tu prompt incluye un ejemplo `{"ok": true}` y falla con `KeyError: '"ok"'`. Por que y como lo arreglas? Y que pasa si pasas
+   a la plantilla una variable que no usa?
+   <details><summary>Respuesta</summary>
+
+   Todo lo que va entre llaves es una variable; para una llave literal se duplica: `{{"ok": true}}`. Una variable de mas se
+   ignora sin error; una que falta lanza `KeyError` con su nombre. Los **valores** que se pasan no se reinterpretan, por eso las
+   instrucciones de formato de un parser se pueden inyectar con `partial`.
+   </details>
+
+10. El modelo devuelve `Claro! Aqui esta: {...}` y tu parser falla. Que estrategia de reintento usas y que limites le pones?
+    <details><summary>Respuesta</summary>
+
+    Se captura la `OutputParserException` y se vuelve a llamar al modelo agregando a los mensajes su respuesta mas un mensaje
+    `human` con el motivo del error y la orden de devolver solo el JSON corregido. Se acota el largo del motivo, se pone un
+    maximo de intentos (cada uno cuesta una llamada) y se decide que hacer al agotarlos: error, valor por defecto o derivar a una
+    persona.
+    </details>
+
 ## M2 · Cadenas, memoria y agentes
 
 Tres ideas que se suelen presentar juntas y que en LangChain v1 cambiaron de forma: encadenar pasos conservando lo que
@@ -3477,6 +4576,20 @@ cual esta escrito; el conjunto ejecutable esta en [ejemplo 17](ejemplos/17_caden
 red). El bloque de pandas se corrio instalando `langchain-experimental` y `pandas` **fuera de `.venv`**, en un directorio
 temporal (`uv pip install --target`) usado por `PYTHONPATH`; ese directorio trae `langchain-core` 1.9.5, que tapo al 1.9.1
 solo en esa corrida. Lo que no se pudo confirmar va marcado "(sin verificar)".
+
+**Ampliacion.** Se suman: la [cadena paso a paso con su depuracion](#la-cadena-ubicacion---plato---receta---tiempo-paso-a-paso-y-como-depurarla),
+la [memoria paso a paso](#memoria-paso-a-paso-que-ve-el-modelo-en-cada-turno) (recorte frente a resumen, crecimiento del
+contexto, memoria larga), el [agente desde cero](#agente-desde-cero-razonar-actuar-observar), el
+[mismo caso como cadena y como agente](#un-mismo-caso-como-cadena-y-como-agente) y el
+[agente sobre una tabla con opciones de aislamiento](#agente-sobre-una-tabla-de-la-pregunta-a-la-operacion-y-como-aislar-codigo-generado).
+Fuentes de esta ampliacion (HTTP 200 el 16/12/2026): [long-term memory](https://docs.langchain.com/oss/python/langchain/long-term-memory),
+[sql-agent](https://docs.langchain.com/oss/python/langchain/sql-agent) (permisos acotados), manejo de errores en
+[tools](https://docs.langchain.com/oss/python/langchain/tools), [`subprocess`](https://docs.python.org/3/library/subprocess.html),
+[`resource`](https://docs.python.org/3/library/resource.html), [limites de recursos de Docker](https://docs.docker.com/engine/containers/resource_constraints/),
+[red `none`](https://docs.docker.com/engine/network/drivers/none/) y [`docker run`](https://docs.docker.com/reference/cli/docker/container/run/).
+Todo el codigo nuevo se corrio con `MODEL=fake`; el comando de Docker **no** se pudo probar (Docker no esta instalado aca) y
+ningun bloque se corrio con un modelo real. Ejemplo integrador:
+[`ejemplos/18_app_completa_langchain.py`](ejemplos/18_app_completa_langchain.py).
 
 ### Resumen de la leccion
 
@@ -3567,6 +4680,116 @@ con un paso espia en el [ejemplo 17](ejemplos/17_cadenas_memoria_agentes.py), pa
 
 Un detalle de `|`: `{"a": x} | {"b": y}` entre dos dict **no** es una cadena sino la union de diccionarios de Python
 (se ve en el [ejemplo 13](ejemplos/13_lcel_y_langgraph.py)); para encadenar con dicts hay que usar `RunnableParallel`.
+
+### La cadena ubicacion -> plato -> receta -> tiempo, paso a paso y como depurarla
+
+**Idea intuitiva.** Es una receta de cocina: primero se decide el plato, con el plato se busca la receta y con la receta se
+calcula el tiempo. Cada paso necesita lo que produjo el anterior; ninguno puede saltearse. Lo que cambia entre `|` y `assign`
+no es el orden sino **que queda en el "mostrador"**: con `|` cada paso tira lo que habia y deja solo su resultado; con
+`RunnablePassthrough.assign` el mostrador conserva todo y suma una cosa nueva.
+
+**El dict despues de cada paso** (cadena de la seccion anterior, con un paso espia `ver(...)` que imprime el dict y lo devuelve
+sin tocarlo). El bloque ademas valida el paso 1 y lo reintenta, para mostrar que pasa cuando un paso intermedio sale mal:
+
+```python
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableLambda, RunnablePassthrough
+from modelo import obtener_modelo
+
+
+def paso(plantilla, *respuestas):
+    return ChatPromptTemplate.from_template(plantilla) | obtener_modelo(respuestas_fake=list(respuestas)) | StrOutputParser()
+
+
+def ver(etiqueta):
+    """Paso espia: imprime el dict que llega y lo devuelve igual (se saca cuando ya no hace falta)."""
+    def _ver(d):
+        print(f"  despues de {etiqueta}: {d}")
+        return d
+    return RunnableLambda(_ver)
+
+
+def validar_plato(d):
+    """Valida la salida del paso 1 antes de que contamine los siguientes: tiene que ser un nombre corto, no una frase."""
+    plato = d["meal"].strip()
+    if not plato or len(plato.split()) > 6 or ":" in plato:
+        raise ValueError(f"paso 'meal' devolvio algo que no es un nombre de plato: {plato!r}")
+    return {**d, "meal": plato}
+
+
+# El paso 1 falla la primera vez (devuelve una frase) y acierta la segunda: el modelo falso recorre su lista en orden
+meal = paso("Dime el plato tipico de {location}. Responde solo con el nombre.",
+            "Claro! Un plato muy tipico de esa zona es: la pizza napolitana, que es famosisima.", "Pizza napolitana")
+recipe = paso("Escribe una receta breve para: {meal}.", "Masa, salsa de tomate y mozzarella.")
+tiempo = paso("Segun esta receta, cuantos minutos de coccion lleva?\n{recipe}", "12 minutos")
+
+paso_1 = (RunnablePassthrough.assign(meal=meal) | RunnableLambda(validar_plato)).with_retry(
+    retry_if_exception_type=(ValueError,), stop_after_attempt=2, wait_exponential_jitter=False)   # reintenta SOLO este paso
+
+cadena = (paso_1 | ver("paso 1 (plato)")
+          | RunnablePassthrough.assign(recipe=recipe) | ver("paso 2 (receta)")
+          | RunnablePassthrough.assign(time=tiempo) | ver("paso 3 (tiempo)"))
+
+resultado = cadena.invoke({"location": "Napoles"})
+print(resultado["meal"], "|", resultado["time"])
+
+# Sin reintento, el error nombra el paso que fallo y la cadena se detiene ahi (no se gasta ninguna llamada despues)
+sin_reintento = RunnablePassthrough.assign(meal=paso("Plato de {location}", "Claro! Un plato muy tipico es: la pizza.")) | RunnableLambda(validar_plato)
+try:
+    sin_reintento.invoke({"location": "Napoles"})
+except ValueError as e:
+    print("ValueError:", e)
+```
+
+Salida:
+
+```text
+  despues de paso 1 (plato): {'location': 'Napoles', 'meal': 'Pizza napolitana'}
+  despues de paso 2 (receta): {'location': 'Napoles', 'meal': 'Pizza napolitana', 'recipe': 'Masa, salsa de tomate y mozzarella.'}
+  despues de paso 3 (tiempo): {'location': 'Napoles', 'meal': 'Pizza napolitana', 'recipe': 'Masa, salsa de tomate y mozzarella.', 'time': '12 minutos'}
+Pizza napolitana | 12 minutos
+ValueError: paso 'meal' devolvio algo que no es un nombre de plato: 'Claro! Un plato muy tipico es: la pizza.'
+```
+
+Se lee asi: el dict **crece** una clave por paso (`location` -> `+meal` -> `+recipe` -> `+time`); el paso 2 recibe `meal` porque
+su plantilla la pide, y el paso 3 recibe `recipe`. Las claves son el contrato entre pasos: si la plantilla del paso 2 dijera
+`{plato}` en vez de `{meal}`, fallaria con un `KeyError` que nombra la variable.
+
+**Por que dividir en vez de pedir todo en un prompt.**
+
+| | Un solo prompt ("dime plato, receta y tiempo de coccion de Napoles") | Cadena de pasos |
+|---|---|---|
+| Llamadas al modelo | 1 | 3 (mas costo y latencia) |
+| Depurar | Hay que leer una respuesta larga para ver que parte fallo | Cada paso se prueba solo y se ve su salida |
+| Formato | Las tres partes salen mezcladas en un texto que hay que separar | Cada paso devuelve un dato acotado (un nombre, un texto, un numero) |
+| Control | El modelo decide todo junto | Se puede validar, corregir o cambiar de modelo en cada paso |
+| Cuando conviene | La tarea es simple y el formato libre alcanza | Cada resultado alimenta al siguiente o necesita verificarse (criterio propio) |
+
+**Como depurar un paso.**
+
+1. **Probarlo aislado**: `meal.invoke({"location": "Napoles"})` muestra solo ese paso, sin gastar las demas llamadas.
+2. **Ver el prompt que llego al modelo**: un espia entre la plantilla y el modelo (`RunnableLambda` que imprime `valor.to_string()`
+   y lo devuelve), como el del [ejemplo 17](ejemplos/17_cadenas_memoria_agentes.py) o el de
+   [Como inspeccionar una cadena](#como-inspeccionar-una-cadena).
+3. **Ver el dict entre pasos** con un `ver(...)` como el de arriba; se saca cuando ya anda.
+4. **Leer el error**: una variable que falta nombra la plantilla y la clave; un `ValueError` propio (como el del validador)
+   nombra el paso. Poner **mensajes de error que digan el paso** ahorra mucho tiempo.
+
+**Que pasa si un paso intermedio sale mal.** El error se **propaga**: la salida mala del paso 1 entra como `{meal}` al paso 2
+y produce una receta de "la pizza, que es famosisima", y el tercer paso calcula el tiempo de esa receta. No hay error, hay
+**basura que se arrastra** y cuesta dos llamadas mas. Por eso se valida **justo despues del paso que puede fallar**:
+
+- El validador es codigo comun (`validar_plato`): un nombre de plato no puede estar vacio, ni tener mas de 6 palabras, ni
+  contener `:`. Levanta un `ValueError` que nombra el paso.
+- `(paso | validador).with_retry(retry_if_exception_type=(ValueError,), stop_after_attempt=2, wait_exponential_jitter=False)`
+  reintenta **solo ese tramo**; con el modelo falso, la primera respuesta es una frase y la segunda el nombre, asi que se
+  recupera. Sin reintento (segunda parte del bloque) la cadena se detiene con el error y **no se gasta ninguna llamada
+  posterior**. El reintento vuelve a llamar al modelo con el mismo prompt, por lo que con `temperature=0` puede repetir la
+  misma respuesta; una variante mas fuerte es reintentar agregando el error al prompt, como en el
+  [caso de texto a JSON](#guia-de-decision-de-parsers-y-caso-practico-de-texto-a-json-validado).
+- Se puede validar con Pydantic (tipos y rangos) en lugar de un `if`: para el tiempo de coccion, un campo `minutos: int` con
+  `ge=1`, y el paso 3 pediria JSON.
 
 ### Memoria: tres generaciones
 
@@ -3687,6 +4910,154 @@ evita que el historial recortado empiece en medio de un intercambio. Recortar pi
 cuesta una llamada extra al modelo (criterio propio: recortar para conversaciones cortas y resumir cuando el contexto
 viejo importa).
 
+### Memoria paso a paso: que ve el modelo en cada turno
+
+**Idea intuitiva.** El modelo es como alguien que lee una **hoja nueva** en cada turno: lo que no este escrito en la hoja no
+existe. La "memoria" es la app copiando en esa hoja lo que se dijo antes. Cada turno la hoja es mas larga, y una hoja
+larga cuesta mas (se paga por token) y tarda mas, hasta que ya no entra en la ventana de contexto.
+
+**Que ve el modelo en cada turno, y cuanto crece.** El bloque simula cuatro turnos con una plantilla con `MessagesPlaceholder`,
+imprime los mensajes que recibe el modelo en cada uno (con una estimacion gruesa de tokens, 4 caracteres por token, que es
+una aproximacion: depende del tokenizador) y proyecta el crecimiento para charlas largas, suponiendo 40 tokens por mensaje
+(supuesto del ejemplo, no un dato medido):
+
+```python
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from modelo import obtener_modelo
+
+SISTEMA = "Eres un asistente de soporte. Responde en una oracion."
+prompt = ChatPromptTemplate.from_messages([("system", SISTEMA), MessagesPlaceholder("historial"), ("human", "{pregunta}")])
+llm = obtener_modelo(respuestas_fake=["Hola Ana.", "Anotado: pedido 5521.", "Tu pedido es el 5521.", "De nada."])
+historial = []
+
+preguntas = ["Me llamo Ana.", "Mi pedido es el 5521.", "Cual era mi pedido?", "Gracias."]
+acumulado = 0
+for turno, pregunta in enumerate(preguntas, 1):
+    mensajes = prompt.invoke({"historial": historial, "pregunta": pregunta}).to_messages()   # lo que ve el modelo AHORA
+    tokens = sum(len(m.content) for m in mensajes) // 4          # estimacion gruesa: ~4 caracteres por token en espanol
+    acumulado += tokens
+    print(f"turno {turno}: el modelo recibe {len(mensajes)} mensajes (~{tokens} tokens): {[m.type for m in mensajes]}")
+    respuesta = llm.invoke(mensajes)
+    historial += [HumanMessage(pregunta), respuesta]                  # la app agrega el intercambio DESPUES de contestar
+print("tokens de entrada acumulados en 4 turnos (~):", acumulado)
+
+
+def mensajes_en_turno(n):
+    """Un system + (n-1) pares anteriores + la pregunta nueva."""
+    return 1 + 2 * (n - 1) + 1
+
+
+for n in (1, 5, 10, 20, 50):
+    print(f"turno {n:>2}: {mensajes_en_turno(n):>3} mensajes; si cada uno pesa ~40 tokens, ~{mensajes_en_turno(n) * 40} tokens de entrada")
+total_20 = sum(mensajes_en_turno(n) * 40 for n in range(1, 21))
+print("entrada total de una charla de 20 turnos (~40 tokens por mensaje):", total_20, "tokens")
+```
+
+Salida: `turno 1: el modelo recibe 2 mensajes (~16 tokens)`, `turno 2: ... 4 mensajes (~24 tokens)`, `turno 3: ... 6 mensajes
+(~34 tokens)`, `turno 4: ... 8 mensajes (~41 tokens)`; y la proyeccion: turno 5 = 10 mensajes (~400 tokens), turno 20 =
+40 mensajes (~1600), turno 50 = 100 mensajes (~4000), y **16.800 tokens de entrada acumulados en una charla de 20 turnos**,
+cuando sin historial serian 1.600 (system + pregunta en cada turno). El mensaje de sistema y toda la historia **se pagan de nuevo en cada turno**: el costo
+total de una conversacion crece con el cuadrado de su largo, no de forma lineal (cada turno reenvia todo lo anterior).
+
+Dos detalles: el turno 4 recibe `system, human, ai, human, ai, human, ai, human` (el modelo ve **sus propias respuestas
+anteriores**), y la app agrega el par `human` + `ai` **despues** de contestar. Si se olvida guardar la respuesta, el modelo "pierde"
+lo que dijo.
+
+**Recortar vs resumir, con un ejemplo donde se ve que se pierde.** Una conversacion de 7 mensajes con tres datos importantes:
+el nombre (Ana), el pedido (5521) y la preferencia (reembolso, no cambio).
+
+```python
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, trim_messages
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from modelo import obtener_modelo
+
+historial = [
+    HumanMessage("Hola, soy Ana."),
+    AIMessage("Hola Ana, en que te ayudo?"),
+    HumanMessage("Quiero devolver un casco, pedido 5521. Vino con la hebilla rota."),
+    AIMessage("Lamento eso. Te genero la devolucion del pedido 5521."),
+    HumanMessage("Prefiero que me devuelvan el dinero, no un cambio."),
+    AIMessage("Anotado: reembolso."),
+    HumanMessage("Y cuanto tarda?"),
+]
+
+
+def como_texto(mensajes):
+    return " | ".join(f"{m.type}: {m.content}" for m in mensajes)
+
+
+# Estrategia 1: RECORTAR. Conserva los ultimos N mensajes y descarta el resto.
+recortado = trim_messages(historial, max_tokens=3, token_counter=len, strategy="last", start_on="human")
+print("RECORTE  :", como_texto(recortado))
+
+# Estrategia 2: RESUMIR. Un modelo condensa lo viejo y se conservan intactos los ultimos mensajes.
+# (aca el resumen esta guionado; con un modelo real su calidad depende del modelo y del prompt)
+resumidor = (ChatPromptTemplate.from_template("Resume esta conversacion en una oracion, sin perder nombres, numeros ni preferencias:\n{texto}")
+             | obtener_modelo(respuestas_fake=["Ana pidio devolver el casco del pedido 5521 (hebilla rota); prefiere reembolso, no cambio."])
+             | StrOutputParser())
+viejos, recientes = historial[:-2], historial[-2:]
+resumen = resumidor.invoke({"texto": como_texto(viejos)})
+con_resumen = [SystemMessage(f"Resumen de la conversacion anterior: {resumen}")] + recientes
+print("RESUMEN  :", como_texto(con_resumen))
+
+# Que se conserva de lo importante
+for dato in ("Ana", "5521", "reembolso"):
+    print(f"{dato!r:12} recorte: {dato in como_texto(recortado)!s:5}  resumen: {dato in como_texto(con_resumen)}")
+```
+
+Salida:
+
+```text
+RECORTE  : human: Prefiero que me devuelvan el dinero, no un cambio. | ai: Anotado: reembolso. | human: Y cuanto tarda?
+RESUMEN  : system: Resumen de la conversacion anterior: Ana pidio devolver el casco del pedido 5521 (hebilla rota); prefiere reembolso, no cambio. | ai: Anotado: reembolso. | human: Y cuanto tarda?
+'Ana'        recorte: False  resumen: True
+'5521'       recorte: False  resumen: True
+'reembolso'  recorte: True   resumen: True
+```
+
+| Estrategia | Que conserva | Que pierde | Costo |
+|---|---|---|---|
+| Recortar (`trim_messages`, o un middleware `@before_model`) | Los ultimos N mensajes, intactos | **Todo lo anterior**: aca se fue el nombre y el numero de pedido, que eran lo que la respuesta siguiente necesitaba | Ninguno extra; es codigo local |
+| Resumir (`SummarizationMiddleware` o un prompt propio) | La esencia de lo viejo, mas los ultimos mensajes intactos | Los detalles que el resumen omita; si el resumen se equivoca, el error queda "guardado" como hecho | Una llamada extra al modelo cada vez que se resume |
+
+El resumen del ejemplo esta **guionado**: con un modelo real su calidad depende del modelo y del prompt (pedirle
+"sin perder nombres, numeros ni preferencias" ayuda, criterio propio). Regla practica (criterio propio): conversaciones
+cortas, recortar; cuando el dato viejo importa, resumir, y los datos que **nunca** pueden perderse (numero de pedido, id de
+cliente) guardarlos aparte, fuera de la conversacion (memoria larga, abajo). Los dos mecanismos conectados a un agente estan
+en [Memoria: tres generaciones](#memoria-tres-generaciones).
+
+**Memoria corta vs memoria larga, en concepto.**
+
+- **Corta (de conversacion).** El historial de **un hilo** (`thread_id`): se guarda con el `checkpointer` del agente y se
+  borra o se deja de usar al terminar esa conversacion. Responde a "que dijimos hace un rato".
+- **Larga (entre conversaciones).** Datos que deben sobrevivir y compartirse entre hilos: preferencias del cliente, su ultimo
+  pedido, hechos aprendidos. En LangChain/LangGraph es un **store**: documentos JSON organizados por `namespace` (como una
+  carpeta, a menudo con el id del usuario) y una `key` (como un nombre de archivo)
+  ([long-term memory](https://docs.langchain.com/oss/python/langchain/long-term-memory)). El agente lee y escribe el store desde
+  sus tools. Mini demostracion con `InMemoryStore` (se pierde al cerrar el proceso; en produccion se usa uno con base de datos):
+
+```python
+from langgraph.store.memory import InMemoryStore
+
+store = InMemoryStore()                         # en produccion se usa un store con base de datos
+namespace = ("clientes", "ana")                 # como una carpeta: aca, los datos del usuario "ana"
+
+store.put(namespace, "preferencias", {"idioma": "es", "devolucion": "reembolso"})
+store.put(namespace, "ultimo_pedido", {"numero": 5521, "estado": "devolucion en curso"})
+
+print(store.get(namespace, "preferencias").value)                       # {'idioma': 'es', 'devolucion': 'reembolso'}
+print([i.key for i in store.search(namespace)])                          # ['preferencias', 'ultimo_pedido'] (el orden puede variar)
+print(store.get(("clientes", "beto"), "preferencias"))                   # None: otro namespace, otros datos
+```
+
+Salida: `{'idioma': 'es', 'devolucion': 'reembolso'}`, `['preferencias', 'ultimo_pedido']` y `None` para otro namespace. Con el
+store, una charla nueva de Ana arranca sabiendo que prefiere reembolso, aunque el hilo anterior ya no exista. Conectarlo a un
+agente (`create_agent(..., store=store)` y leerlo con `runtime.store` desde una tool) esta explicado en la doc citada; no se
+probo aca con un modelo real (sin verificar). Criterio propio: lo que se guarda en memoria larga es **dato personal**; hay
+que decidir que se guarda, por cuanto tiempo y como se borra a pedido del usuario.
+
 ### Agentes: el modelo decide que hacer
 
 La doc define un agente como "a model calling tools in a loop until a given task is complete"
@@ -3734,6 +5105,183 @@ por defecto es `'continue'`: bloquea la llamada de sobra pero **el bucle sigue**
 `'end'`/`'error'` o el `recursion_limit` lo cortan (se comprobo). Nota de la corrida: un modelo falso que repite el **mismo**
 `id` de tool call rompe el enrutado con `KeyError: 'model'`; los ids deben ser distintos, como en un modelo real.
 
+### Agente desde cero: razonar, actuar, observar
+
+**Idea intuitiva.** Una cadena es una receta que se sigue al pie de la letra. Un agente es una persona con una caja de
+herramientas a la que se le da un objetivo: **mira** la situacion, **decide** que herramienta usar, la **usa**, **mira el
+resultado** y decide de nuevo, hasta que cree tener la respuesta. En LangChain ese ciclo se repite asi:
+
+```text
+        +----------------------------------------------+
+        v                                              |
+ mensajes ---> MODELO decide -----> pide una tool? ----si----> el CODIGO ejecuta la tool
+ (pregunta,     (razonar)                |                    y agrega un ToolMessage (observar)
+  historial)                             no
+                                         v
+                                  respuesta final al usuario
+```
+
+- **Razonar**: el modelo lee todos los mensajes y decide: responder, o pedir una tool con ciertos argumentos
+  (`AIMessage.tool_calls`).
+- **Actuar**: el codigo (no el modelo) ejecuta la funcion.
+- **Observar**: el resultado vuelve como `ToolMessage` y el modelo lo lee en la vuelta siguiente.
+
+**Traza comentada de una consulta con dos tools encadenadas.** Pregunta: "Cuando llega el pedido de Ana?". La segunda tool
+necesita un dato (el id del cliente) que **solo existe despues** de ejecutar la primera: ahi se ve por que no alcanza una
+llamada. El razonamiento del modelo esta guionado (con un modelo real lo decide el); lo demas es codigo real de `create_agent`:
+
+```python
+from langchain.agents import create_agent
+from langchain_core.messages import AIMessage
+from langchain_core.tools import tool
+from modelo import obtener_modelo
+
+CLIENTES = {"ana": "C-7", "beto": "C-9"}
+PEDIDOS = {"C-7": {"numero": 5521, "estado": "en camino", "entrega": "18/12/2026"}, "C-9": {"numero": 5530, "estado": "entregado", "entrega": "10/12/2026"}}
+
+
+@tool
+def buscar_cliente(nombre: str) -> str:
+    """Devuelve el id interno (por ejemplo C-7) de un cliente a partir de su nombre de pila en minusculas.
+
+    Usala primero: las demas herramientas piden el id, no el nombre.
+    Si el cliente no existe devuelve un texto que empieza con ERROR.
+    """
+    return CLIENTES.get(nombre.lower(), f"ERROR: no hay un cliente llamado {nombre}.")
+
+
+@tool
+def estado_pedido(id_cliente: str) -> str:
+    """Devuelve el estado y la fecha de entrega del ultimo pedido de un cliente.
+
+    Args:
+        id_cliente: el id que devuelve buscar_cliente, con el formato C-<numero>.
+    """
+    pedido = PEDIDOS.get(id_cliente)
+    return f"pedido {pedido['numero']}: {pedido['estado']}, entrega {pedido['entrega']}" if pedido else f"ERROR: id {id_cliente} desconocido."
+
+
+# Lo que ve el modelo de cada tool: el nombre, la descripcion (el docstring) y el esquema de argumentos
+print(estado_pedido.name, "|", estado_pedido.args)
+
+# El "razonamiento" del modelo esta guionado: pide una tool, ve el resultado y pide la siguiente
+guion = [
+    AIMessage("", tool_calls=[{"name": "buscar_cliente", "args": {"nombre": "ana"}, "id": "c1"}]),     # ACTUAR (1)
+    AIMessage("", tool_calls=[{"name": "estado_pedido", "args": {"id_cliente": "C-7"}, "id": "c2"}]),  # ACTUAR (2) con lo observado
+    AIMessage("El pedido 5521 de Ana esta en camino y llega el 18/12/2026."),                           # RESPONDER
+]
+agente = create_agent(obtener_modelo(respuestas_fake=guion), tools=[buscar_cliente, estado_pedido],
+                      system_prompt="Respondes sobre pedidos. Primero busca al cliente y despues su pedido. No inventes datos.")
+r = agente.invoke({"messages": [{"role": "user", "content": "Cuando llega el pedido de Ana?"}]})
+for m in r["messages"]:
+    if m.type == "ai" and m.tool_calls:
+        print(f"[ai   ] PIDE {m.tool_calls[0]['name']}({m.tool_calls[0]['args']})")
+    else:
+        print(f"[{m.type:5}] {m.content}")
+```
+
+Salida:
+
+```text
+estado_pedido | {'id_cliente': {'title': 'Id Cliente', 'type': 'string'}}
+[human] Cuando llega el pedido de Ana?
+[ai   ] PIDE buscar_cliente({'nombre': 'ana'})
+[tool ] C-7
+[ai   ] PIDE estado_pedido({'id_cliente': 'C-7'})
+[tool ] pedido 5521: en camino, entrega 18/12/2026
+[ai   ] El pedido 5521 de Ana esta en camino y llega el 18/12/2026.
+```
+
+Lectura de la traza, vuelta por vuelta:
+
+1. **Vuelta 1.** El modelo ve la pregunta y el `system_prompt`. Razona que necesita el id y **pide** `buscar_cliente(nombre='ana')`.
+   El codigo ejecuta la funcion y agrega `[tool] C-7`.
+2. **Vuelta 2.** El modelo ve la pregunta **y** `C-7`. Con ese dato pide `estado_pedido(id_cliente='C-7')`. Observa el resultado.
+3. **Vuelta 3.** Con todo lo necesario, no pide mas tools y redacta la respuesta final. El bucle termina.
+
+Fijate que el valor `C-7` pasa de una tool a la otra **a traves del modelo** (no por una variable del programa): por eso las
+descripciones tienen que decir que formato produce una y espera la otra.
+
+**Como escribir un buen docstring de tool.** El docstring es la **descripcion que lee el modelo** para decidir si usar la
+tool y con que argumentos (la doc de tools: "the docstring should be informative and concise", y los type hints son
+obligatorios porque definen el esquema; [tools](https://docs.langchain.com/oss/python/langchain/tools)). Criterio propio:
+
+| Mal | Bien |
+|---|---|
+| `"""Busca cosas."""` | `"""Devuelve el id interno (C-7) de un cliente a partir de su nombre de pila en minusculas."""` |
+| No dice cuando usarla | "Usala primero: las demas herramientas piden el id, no el nombre." |
+| Argumento ambiguo (`dato: str`) | `id_cliente: el id que devuelve buscar_cliente, con el formato C-<numero>` |
+| No dice que pasa si falla | "Si el cliente no existe devuelve un texto que empieza con ERROR." |
+| Hace tres cosas | Una tool, una responsabilidad; nombre en `snake_case` y verbo (`buscar_cliente`, no `Buscar Cliente`; la doc advierte que algunos proveedores rechazan nombres con espacios) |
+
+**Que hacer con los errores de las tools.** Hay dos caminos y conviene elegir uno a proposito:
+
+- **Devolver un texto de error** desde la tool (`"ERROR: no hay un cliente llamado X."`): el modelo lo lee como cualquier
+  resultado y corrige el pedido (es lo que hace la tool del [ejemplo 17](ejemplos/17_cadenas_memoria_agentes.py)).
+- **Dejar que la tool lance una excepcion** y convertirla en mensaje con un middleware `@wrap_tool_call`, como indica la doc
+  de tools en su seccion de manejo de errores. Sin ese middleware, la excepcion **sale** de `invoke` y corta todo:
+
+```python
+from collections.abc import Callable
+
+from langchain.agents import create_agent
+from langchain.agents.middleware import wrap_tool_call
+from langchain.messages import ToolMessage
+from langchain.tools.tool_node import ToolCallRequest
+from langchain_core.messages import AIMessage
+from langchain_core.tools import tool
+from modelo import obtener_modelo
+
+
+@tool
+def dividir(a: float, b: float) -> float:
+    """Divide a entre b."""
+    return a / b                       # con b = 0 lanza ZeroDivisionError
+
+
+@wrap_tool_call
+def errores_como_mensaje(request: ToolCallRequest, handler: Callable[[ToolCallRequest], ToolMessage]) -> ToolMessage:
+    """Convierte una excepcion de la tool en un ToolMessage que el modelo puede leer y corregir."""
+    try:
+        return handler(request)
+    except Exception as e:
+        return ToolMessage(content=f"ERROR al ejecutar la herramienta: {e}. Revisa los argumentos e intenta de nuevo.",
+                           tool_call_id=request.tool_call["id"])
+
+
+def pedir(args, id_):
+    return AIMessage("", tool_calls=[{"name": "dividir", "args": args, "id": id_}])
+
+
+guion = [pedir({"a": 10, "b": 0}, "c1"), pedir({"a": 10, "b": 4}, "c2"), AIMessage("10 / 4 = 2.5")]
+
+sin_manejo = create_agent(obtener_modelo(respuestas_fake=guion), tools=[dividir])
+try:
+    sin_manejo.invoke({"messages": [("user", "Cuanto es 10 / 0?")]})
+except Exception as e:
+    print("sin manejo ->", type(e).__name__, e)
+
+con_manejo = create_agent(obtener_modelo(respuestas_fake=guion), tools=[dividir], middleware=[errores_como_mensaje])
+r = con_manejo.invoke({"messages": [("user", "Cuanto es 10 / 0?")]})
+for m in r["messages"][1:]:
+    print(f"[{m.type}]", m.content or [(c["name"], c["args"]) for c in m.tool_calls])
+```
+
+Salida:
+
+```text
+sin manejo -> ZeroDivisionError float division by zero
+[ai] [('dividir', {'a': 10, 'b': 0})]
+[tool] ERROR al ejecutar la herramienta: float division by zero. Revisa los argumentos e intenta de nuevo.
+[ai] [('dividir', {'a': 10, 'b': 4})]
+[tool] 2.5
+[ai] 10 / 4 = 2.5
+```
+
+Con el middleware, el modelo ve el error, vuelve a pedir la tool con argumentos corregidos (el guion lo simula) y llega a la
+respuesta. Detalles: el mensaje de error **no debe filtrar datos internos** (rutas, claves, SQL) porque lo lee el modelo y
+termina en el chat; y conviene un tope de vueltas (`ModelCallLimitMiddleware`) para que un error persistente no genere un bucle.
+
 ### Cadena vs agente: cuando usar cada uno
 
 | | Cadena (LCEL / prompt chaining) | Agente (`create_agent`) |
@@ -3749,6 +5297,94 @@ por defecto es `'continue'`: bloquea la llamada de sobra pero **el bucle sigue**
 Regla (criterio propio): si se puede dibujar el recorrido sin saber la respuesta, es una cadena; si el recorrido depende
 de lo que el modelo vaya encontrando, un agente, con limites. Muchas apps mezclan ambos: una cadena fija que en un paso
 llama a un agente, o un grafo ([LCEL vs LangGraph](#lcel-vs-langgraph)).
+
+### Un mismo caso como cadena y como agente
+
+Caso: un cliente pregunta por su pedido. Hay dos "consultas" posibles (buscar el cliente y buscar su pedido) y una respuesta
+final. Se resuelve de las dos formas y se **cuenta cuantas veces se consulta el sistema de pedidos** con dos mensajes
+distintos: uno que necesita los datos y un saludo que no los necesita.
+
+```python
+from langchain.agents import create_agent
+from langchain_core.messages import AIMessage
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableLambda, RunnablePassthrough
+from langchain_core.tools import tool
+from modelo import obtener_modelo
+
+CLIENTES = {"ana": "C-7"}
+PEDIDOS = {"C-7": "pedido 5521: en camino, entrega 18/12/2026"}
+consultas = {"cadena": 0, "agente": 0}          # cuantas veces se consulto el "sistema de pedidos" en cada enfoque
+
+
+def buscar_cliente(nombre, enfoque):
+    consultas[enfoque] += 1
+    return CLIENTES.get(nombre.lower(), "desconocido")
+
+
+def estado_pedido(id_cliente, enfoque):
+    consultas[enfoque] += 1
+    return PEDIDOS.get(id_cliente, "sin pedidos")
+
+
+# --- ENFOQUE 1: CADENA. El recorrido esta fijado: siempre busca al cliente, siempre busca el pedido, siempre redacta ---
+redactar = (ChatPromptTemplate.from_template("Datos: {pedido}\nResponde la pregunta del cliente: {pregunta}")
+            | obtener_modelo(respuestas_fake=["Tu pedido esta en camino.", "Hola! En que te ayudo?"]) | StrOutputParser())
+cadena = (RunnablePassthrough.assign(id=RunnableLambda(lambda d: buscar_cliente(d["nombre"], "cadena")))
+          | RunnablePassthrough.assign(pedido=RunnableLambda(lambda d: estado_pedido(d["id"], "cadena")))
+          | redactar)
+
+# --- ENFOQUE 2: AGENTE. El modelo decide si hace falta consultar y que consultar ---
+@tool
+def buscar_cliente_tool(nombre: str) -> str:
+    """Devuelve el id interno (C-<numero>) de un cliente a partir de su nombre de pila."""
+    return buscar_cliente(nombre, "agente")
+
+
+@tool
+def estado_pedido_tool(id_cliente: str) -> str:
+    """Devuelve el estado del ultimo pedido de un cliente a partir de su id (C-<numero>)."""
+    return estado_pedido(id_cliente, "agente")
+
+
+def llamada(nombre, args, id_):
+    return AIMessage("", tool_calls=[{"name": nombre, "args": args, "id": id_}])
+
+
+guion = [llamada("buscar_cliente_tool", {"nombre": "ana"}, "c1"), llamada("estado_pedido_tool", {"id_cliente": "C-7"}, "c2"),
+         AIMessage("Tu pedido esta en camino."),             # pregunta 1: dos consultas
+         AIMessage("Hola! En que te ayudo?")]                # pregunta 2: el modelo decide no consultar nada
+agente = create_agent(obtener_modelo(respuestas_fake=guion), tools=[buscar_cliente_tool, estado_pedido_tool])
+
+# Pregunta 1: necesita datos. Pregunta 2: un saludo, no necesita ninguno.
+print("cadena :", cadena.invoke({"nombre": "ana", "pregunta": "Donde esta mi pedido?"}))
+print("cadena :", cadena.invoke({"nombre": "ana", "pregunta": "Hola!"}))
+print("agente :", agente.invoke({"messages": [("user", "Soy Ana. Donde esta mi pedido?")]})["messages"][-1].content)
+print("agente :", agente.invoke({"messages": [("user", "Hola!")]})["messages"][-1].content)
+print("consultas al sistema de pedidos:", consultas)        # {'cadena': 4, 'agente': 2}
+```
+
+Salida: `cadena : Tu pedido esta en camino.`, `cadena : Hola! En que te ayudo?`, `agente : Tu pedido esta en camino.`,
+`agente : Hola! En que te ayudo?` y `consultas al sistema de pedidos: {'cadena': 4, 'agente': 2}`.
+
+Que muestra (el guion hace que el agente se comporte como lo haria uno bien instruido; con un modelo real **puede no hacerlo**):
+
+| | Cadena | Agente |
+|---|---|---|
+| Pregunta "Donde esta mi pedido?" | 2 consultas + 1 redaccion | 2 consultas (pedidas por el modelo) + respuesta |
+| Saludo "Hola!" | **Igual** 2 consultas + 1 redaccion: el recorrido esta fijado | 0 consultas: el modelo decide que no hacen falta |
+| Total de consultas en las dos preguntas | 4 | 2 |
+| Costo previsible | Si: siempre las mismas llamadas | No: depende de lo que decida el modelo |
+| Que pasa si el modelo se equivoca | Puede redactar mal; las consultas igual se hicieron | Puede **elegir la tool equivocada o no usar ninguna** y contestar de memoria |
+| Depuracion | Cada paso es codigo propio | Hay que leer la traza de mensajes |
+
+**Cuando conviene cada uno** (criterio propio): la cadena cuando el recorrido es siempre el mismo (aca, si **todos** los
+mensajes fueran consultas de pedido, la cadena es mas barata, mas rapida y mas facil de probar); el agente cuando el
+recorrido **depende** de lo que diga el usuario o de lo que se vaya encontrando (saludos, preguntas de devolucion, de factura, de
+stock...) y el costo de hacer siempre todas las consultas no se justifica. Un termino medio muy usado: una **cadena que
+clasifica** el mensaje y despues deriva a un agente o a otra cadena segun la categoria
+([etapa 2 de LCEL a LangGraph](#cuando-pasar-de-lcel-a-langgraph-senales-y-un-flujo-que-crece)).
 
 ### Agente de datos: pandas, codigo generado y su riesgo
 
@@ -3813,6 +5449,147 @@ el docstring de la tool describe las columnas y las operaciones (es lo que ve el
 solo la tool y que corrija si ve `ERROR`, y un pedido fuera de la lista blanca (`operacion="ejecutar"`) vuelve como un
 `ToolMessage` con el error y las opciones validas, lo que le permite corregirse en la vuelta siguiente. Con `MODEL=fake` el
 guion ya trae esa correccion: se ve la mecanica, no la calidad del modelo.
+
+### Agente sobre una tabla: de la pregunta a la operacion, y como aislar codigo generado
+
+**Como traduce una pregunta en una operacion.** En el diseno seguro del [ejemplo 17](ejemplos/17_cadenas_memoria_agentes.py), el
+modelo **no escribe codigo**: completa los argumentos de una tool que ya existe. Es como llenar un formulario en vez de escribir una
+consulta libre. La tool expone un menu cerrado (`operacion`, `columna`, `filtro_columna`, `filtro_valor`) y el modelo elige cada
+valor a partir de la pregunta. El bloque llama a la tool con los argumentos que **deberia** producir el modelo en cada caso
+(no hay modelo en este bloque; con uno real, que los produzca bien es lo que hay que verificar):
+
+```python
+from langchain_core.tools import tool
+
+TABLA = [
+    {"ciudad": "Rosario", "producto": "yerba", "unidades": 120, "precio": 3500.0},
+    {"ciudad": "Rosario", "producto": "mate", "unidades": 40, "precio": 8200.0},
+    {"ciudad": "Cordoba", "producto": "yerba", "unidades": 90, "precio": 3600.0},
+    {"ciudad": "Cordoba", "producto": "termo", "unidades": 25, "precio": 21000.0},
+    {"ciudad": "Salta", "producto": "mate", "unidades": 60, "precio": 7900.0},
+]
+OPERACIONES = {"suma": sum, "promedio": lambda xs: sum(xs) / len(xs), "maximo": max, "minimo": min, "cantidad": len}
+
+
+@tool
+def consultar_ventas(operacion: str, columna: str, filtro_columna: str = "", filtro_valor: str = "") -> str:
+    """Calcula un valor sobre la tabla de ventas (columnas: ciudad, producto, unidades, precio). Solo lectura.
+
+    Args:
+        operacion: suma, promedio, maximo, minimo o cantidad.
+        columna: unidades o precio.
+        filtro_columna: opcional, ciudad o producto.
+        filtro_valor: valor a igualar en filtro_columna, por ejemplo Rosario.
+    """
+    if operacion not in OPERACIONES or columna not in ("unidades", "precio") or filtro_columna not in ("", "ciudad", "producto"):
+        return "ERROR: pedido fuera de lo permitido (operaciones: suma, promedio, maximo, minimo, cantidad)."
+    filas = [f for f in TABLA if not filtro_columna or str(f[filtro_columna]).lower() == filtro_valor.lower()]
+    return str(OPERACIONES[operacion]([f[columna] for f in filas])) if filas else "ERROR: ninguna fila cumple el filtro."
+
+
+# Pregunta en lenguaje natural -> argumentos que el modelo debe producir -> resultado de la tool
+casos = [
+    ("Cuantas unidades se vendieron en Rosario?", {"operacion": "suma", "columna": "unidades", "filtro_columna": "ciudad", "filtro_valor": "Rosario"}),
+    ("Cual es el precio promedio del mate?", {"operacion": "promedio", "columna": "precio", "filtro_columna": "producto", "filtro_valor": "mate"}),
+    ("Cuantas filas hay de Salta?", {"operacion": "cantidad", "columna": "unidades", "filtro_columna": "ciudad", "filtro_valor": "Salta"}),
+    ("Borra la tabla", {"operacion": "borrar", "columna": "unidades"}),            # no existe esa operacion
+]
+for pregunta, args in casos:
+    print(f"{pregunta:45} -> {consultar_ventas.invoke(args)}")
+```
+
+Salida:
+
+```text
+Cuantas unidades se vendieron en Rosario?     -> 160
+Cual es el precio promedio del mate?          -> 8050.0
+Cuantas filas hay de Salta?                   -> 1
+Borra la tabla                                -> ERROR: pedido fuera de lo permitido (operaciones: suma, promedio, maximo, minimo, cantidad).
+```
+
+| Pregunta | Operacion | Columna | Filtro |
+|---|---|---|---|
+| "unidades en Rosario" | `suma` | `unidades` | `ciudad = Rosario` |
+| "precio promedio del mate" | `promedio` | `precio` | `producto = mate` |
+| "cuantas filas de Salta" | `cantidad` | cualquiera numerica | `ciudad = Salta` |
+| "borra la tabla" | no existe | - | rechazada con un `ERROR` que el modelo puede leer |
+
+Limites de este diseno (criterio propio): solo responde lo que el menu permite (no hay "producto mas vendido" hasta que se
+agregue una operacion), y el modelo todavia puede **elegir mal** los argumentos (sumar `precio` en vez de `unidades`); por eso
+conviene mostrar al usuario los argumentos usados, no solo el numero. A cambio, **no hay ejecucion de codigo del modelo**.
+
+**Si de verdad hiciera falta ejecutar codigo generado** (calculos que el menu no cubre), el codigo del modelo es entrada no
+confiable y hay que **aislarlo**. Opciones, de menos a mas aislamiento:
+
+| Opcion | Que aporta | Que NO resuelve |
+|---|---|---|
+| **No ejecutar codigo** (tools acotadas, como arriba) | Elimina el riesgo de raiz | Menos flexibilidad |
+| **Subproceso con tope de tiempo y entorno vacio** (`subprocess.run(timeout=...)`, `env={}`, `resource.setrlimit` en Unix; ver el bloque de abajo) | Corta bucles infinitos, limita CPU y no hereda las claves del entorno | Sigue pudiendo leer archivos y usar la red: **no es un sandbox** |
+| **Contenedor sin red, con limites de recursos** (Docker: `--network none`, `--memory`, `--cpus`, `--pids-limit`) | Aisla el sistema de archivos y la red; limita memoria, CPU y procesos | Hay que construir y mantener la imagen; un contenedor no es una frontera de seguridad perfecta |
+| **Permisos minimos** (`--user` sin privilegios, `--read-only`, `--cap-drop ALL`, datos montados en solo lectura, ninguna credencial dentro) | Reduce el dano de lo que logre ejecutar | No evita que lea los datos que se le montaron |
+| **Limites de tiempo y memoria** en cada ejecucion (`timeout`, `--memory`) | Acota costo y evita que un proceso agote la maquina | No evita acciones daninas dentro del limite |
+| **Servicio de sandbox gestionado** (microVM u otro aislamiento remoto) | Aislamiento mas fuerte y fuera de tu maquina | Costo y dependencia de un tercero; no evaluado aca |
+
+Fuentes oficiales de los mecanismos: [`subprocess.run` y su `timeout`](https://docs.python.org/3/library/subprocess.html),
+[`resource`](https://docs.python.org/3/library/resource.html) (limites del proceso, solo Unix),
+[limites de recursos de Docker](https://docs.docker.com/engine/containers/resource_constraints/),
+[el driver de red `none`](https://docs.docker.com/engine/network/drivers/none/) y
+[`docker run`](https://docs.docker.com/reference/cli/docker/container/run/) (`--read-only`, `--cap-drop`, `--user`, `--pids-limit`).
+La doc de LangChain sobre agentes SQL da la misma recomendacion para bases de datos: dar al agente permisos de conexion
+**lo mas acotados posible**, lo que mitiga pero no elimina el riesgo
+([sql-agent](https://docs.langchain.com/oss/python/langchain/sql-agent)).
+
+El subproceso con limites, que **corre tal cual** y muestra hasta donde llega (y donde no):
+
+```python
+import os
+import resource
+import subprocess
+import sys
+
+
+def correr_codigo(codigo, segundos=2):
+    """Corre texto de Python en OTRO proceso con tope de tiempo y entorno vacio. NO es un sandbox completo."""
+    def limites():                                                   # se ejecuta en el proceso hijo antes de arrancar
+        resource.setrlimit(resource.RLIMIT_CPU, (segundos, segundos))   # tope de CPU (solo Unix)
+
+    try:
+        r = subprocess.run([sys.executable, "-I", "-c", codigo], capture_output=True, text=True,
+                           timeout=segundos, preexec_fn=limites, env={})   # env={}: no hereda variables (claves, tokens)
+        return (r.stdout or r.stderr).strip()[:200]
+    except subprocess.TimeoutExpired:
+        return f"CORTADO: supero {segundos} s"
+
+
+print(correr_codigo("print(sum([120, 90, 40]))"))                             # 250
+print(correr_codigo("while True: pass"))                                      # CORTADO: supero 2 s
+os.environ["API_KEY_DE_PRUEBA"] = "no-es-una-clave-real"
+print(correr_codigo("import os; print('API_KEY_DE_PRUEBA' in os.environ)"))   # False: no hereda las variables del padre
+print(correr_codigo("print(len(open('/etc/hosts').read()) > 0)"))             # True: AUN PUEDE LEER ARCHIVOS (y usar la red)
+```
+
+Salida: `250`, `CORTADO: supero 2 s` (el bucle infinito se corta), `False` (el hijo no heredo la variable del entorno del
+padre) y `True` (**pudo leer un archivo del sistema**: no hay aislamiento de archivos ni de red). El `preexec_fn` de
+`subprocess` no es seguro si el programa usa hilos (lo advierte su doc); `resource.setrlimit` no se probo para memoria
+en este equipo.
+
+Un contenedor con los mismos limites se lanzaria asi (criterio propio; **no se pudo probar: Docker no esta instalado aca**):
+
+```bash
+# Fragmento (no se ejecuta aca): una linea por opcion para que se lea cada una
+docker run --rm \
+  --network none \
+  --memory 256m --cpus 0.5 --pids-limit 64 \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --user 65534 \
+  -v "$PWD/datos:/datos:ro" \
+  python:3.13-slim python -I -c "print(sum(range(10)))"
+```
+
+Los nombres de las opciones estan en la doc de `docker run` citada; la combinacion exacta (por ejemplo `--user 65534`,
+`python:3.13-slim`) es una eleccion propia, sin verificar. El codigo del modelo entraria por un archivo montado o por la
+entrada estandar, **nunca** concatenado en una linea de shell. Y aunque se aisle, se mantienen los topes de vueltas del
+agente y se registra que codigo se ejecuto.
 
 ### Material viejo -> hoy
 
@@ -3891,10 +5668,47 @@ guion ya trae esa correccion: se ve la mecanica, no la calidad del modelo.
    para que corrija, o un sandbox si hace falta codigo libre.
    </details>
 
+7. Un paso intermedio de tu cadena devuelve una frase en vez de un nombre y los pasos siguientes siguen "funcionando". Que
+   riesgo hay y como lo cortas?
+   <details><summary>Respuesta</summary>
+
+   El error se propaga como basura: el dato malo entra a la plantilla siguiente y se gastan llamadas con una entrada
+   equivocada. Se valida **justo despues** del paso que puede fallar (un `RunnableLambda` que lanza un `ValueError` que nombra el
+   paso) y, si conviene, se reintenta solo ese tramo con `with_retry(retry_if_exception_type=(ValueError,))`.
+   </details>
+
+8. Una charla de 20 turnos reenvia el historial completo cada vez. Como crece el costo y que conservan el recorte y el resumen?
+   <details><summary>Respuesta</summary>
+
+   Cada turno reenvia todo lo anterior, asi que el costo total crece con el cuadrado del largo (con 40 tokens por mensaje, ~16.800
+   tokens de entrada en 20 turnos frente a ~1.600 sin historial; supuesto del ejemplo). El recorte conserva los ultimos mensajes
+   intactos y pierde lo anterior (aca, el nombre y el numero de pedido); el resumen conserva la esencia pero cuesta una llamada
+   extra y puede omitir detalles. Los datos que no pueden perderse van a una memoria larga (store).
+   </details>
+
+9. En una traza con `buscar_cliente` y `estado_pedido`, de donde sale el id que recibe la segunda tool, y que tiene que decir su
+   docstring?
+   <details><summary>Respuesta</summary>
+
+   Sale del resultado de la primera tool, que el modelo lee como `ToolMessage` y copia en los argumentos de la segunda: pasa **por
+   el modelo**, no por una variable del programa. Por eso los docstrings dicen que formato produce una tool (`C-7`) y cual espera la
+   otra (`id_cliente` con formato `C-<numero>`), cuando usarla y que devuelve si falla (texto que empieza con `ERROR`).
+   </details>
+
+10. Hay que responder preguntas sobre una tabla. Cuando preferis una tool de menu cerrado, cuando codigo generado y que aislamiento
+    pedirias para este ultimo?
+    <details><summary>Respuesta</summary>
+
+    Menu cerrado (operacion, columna y filtro en lista blanca) mientras las preguntas entren en el menu: no ejecuta codigo del
+    modelo. Codigo generado solo si el menu no alcanza, y entonces aislado: contenedor sin red (`--network none`), con limites de
+    memoria, CPU y procesos, sistema de archivos de solo lectura, usuario sin privilegios, datos montados en solo lectura,
+    sin credenciales dentro y con tope de tiempo. Un subproceso con timeout corta bucles pero no aisla archivos ni red.
+    </details>
+
 ## Ejemplos de codigo
 
 En [`ejemplos/`](ejemplos/README.md): plantillas de prompts, few-shot, LCEL, JSON, agente con tools, RAG minimo (11), CoT y self-consistency (12), LCEL en detalle y LangGraph (13),
-aplicaciones de LangChain y CoT vs prompt chaining (14), resumen map-reduce y extraccion verificada (15), mensajes, selectores de ejemplos y parsers (16), cadenas con salidas intermedias, memoria y agente de datos seguro (17) y app Flask. La practica del M1 esta en [`labs/m1-prompt-templates/`](labs/m1-prompt-templates/README.md). Correr desde la raiz del repo con `MODEL=fake .venv/bin/python 01-develop-genai-apps-get-started/ejemplos/01_prompt_template.py`.
+aplicaciones de LangChain y CoT vs prompt chaining (14), resumen map-reduce y extraccion verificada (15), mensajes, selectores de ejemplos y parsers (16), cadenas con salidas intermedias, memoria y agente de datos seguro (17), una mini app completa de atencion al cliente que integra plantillas, ramas en paralelo, salida estructurada con reintento, memoria por conversacion, una tool acotada y streaming (18) y app Flask. La practica del M1 esta en [`labs/m1-prompt-templates/`](labs/m1-prompt-templates/README.md). Correr desde la raiz del repo con `MODEL=fake .venv/bin/python 01-develop-genai-apps-get-started/ejemplos/01_prompt_template.py`.
 
 ## Apuntes propios
 

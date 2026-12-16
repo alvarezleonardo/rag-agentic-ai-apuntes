@@ -31,6 +31,7 @@ cp .env.example .env     # y editar MODEL segun el proveedor
 | `15_resumen_map_reduce.py` | Resumen de un texto largo: un solo prompt vs map-reduce con `.batch`; extraccion de cifras a un esquema Pydantic y verificacion en codigo de que cada cifra este en el texto | Si (o `MODEL=fake`) |
 | `16_mensajes_selectores_parsers.py` | Mensajes y parsers sin red: modelo de texto vs chat model, ciclo completo de tool (`AIMessage` con `tool_calls` -> ejecucion en codigo -> `ToolMessage` -> respuesta); selectores de ejemplos (`LengthBasedExampleSelector`, `SemanticSimilarityExampleSelector`, MMR) conectados a `FewShotPromptTemplate`/`FewShotChatMessagePromptTemplate` (con embeddings falsos: no semantico); y parsers JSON, XML, CSV y pandas sobre los mismos datos, con la diferencia entre parsear y validar (`PydanticOutputParser`, `with_structured_output`). El tramo de pandas se omite si el paquete no esta instalado | Si (o `MODEL=fake`) |
 | `17_cadenas_memoria_agentes.py` | Cadena de 3 pasos (ubicacion -> plato -> receta -> tiempo): `\|` simple (solo queda la ultima salida) vs `RunnablePassthrough.assign` (se conservan las cuatro), y la version vieja `LLMChain` + `SequentialChain` si `langchain-classic` esta instalado; memoria a mano con `InMemoryChatMessageHistory` (leer antes, escribir despues, mensajes que recibe el modelo en el turno 2) y `trim_messages`, y la via actual `create_agent` + `InMemorySaver` con dos `thread_id`; agente de datos seguro sobre una tabla en memoria con una tool de solo lectura y operaciones y columnas en lista blanca (sin ejecutar codigo del modelo; un pedido invalido vuelve como error) y `ModelCallLimitMiddleware`. Con fake se ve la mecanica, no la calidad | Si (o `MODEL=fake`); la parte C necesita tool calling |
+| `18_app_completa_langchain.py` | Mini aplicacion de atencion al cliente que junta lo anterior: plantillas, tres ramas en paralelo (`RunnableParallel`: tono, resumen y ticket), salida estructurada validada con `PydanticOutputParser` y reintento que le devuelve el error al modelo, un agente (`create_agent`) con memoria por conversacion (`InMemorySaver` + `thread_id`), una tool de solo lectura (`estado_pedido`) con manejo de errores (`wrap_tool_call`) y tope de vueltas, y la respuesta en streaming. Con fake las respuestas estan guionadas (el primer ticket sale invalido a proposito para ver el reintento); con un modelo real el guion se ignora y hace falta tool calling | Si (o `MODEL=fake`); la parte del agente necesita tool calling |
 | `06_flask_app/` | Flask con `POST /generar` que devuelve JSON desde una cadena, y `index.html` | Si |
 | `modelo.py` | Helper: `init_chat_model` segun `MODEL`, o modelo falso | - |
 
@@ -41,6 +42,7 @@ Desde la raiz del repo:
 ```bash
 .venv/bin/python 01-develop-genai-apps-get-started/ejemplos/01_prompt_template.py
 MODEL=fake .venv/bin/python 01-develop-genai-apps-get-started/ejemplos/03_lcel_chain.py
+MODEL=fake .venv/bin/python 01-develop-genai-apps-get-started/ejemplos/18_app_completa_langchain.py
 MODEL=fake .venv/bin/python 01-develop-genai-apps-get-started/ejemplos/06_flask_app/app.py
 ```
 
@@ -68,7 +70,9 @@ MODEL=fake .venv/bin/python 01-develop-genai-apps-get-started/ejemplos/06_flask_
 - Retrieval/RAG: https://docs.langchain.com/oss/python/langchain/retrieval y vector stores: https://docs.langchain.com/oss/python/integrations/vectorstores
 - Tools: https://docs.langchain.com/oss/python/langchain/tools
 - Agentes: https://docs.langchain.com/oss/python/langchain/agents y middleware: https://docs.langchain.com/oss/python/langchain/middleware/built-in
-- Memoria de corto plazo: https://docs.langchain.com/oss/python/langchain/short-term-memory
+- Memoria de corto plazo: https://docs.langchain.com/oss/python/langchain/short-term-memory y de largo plazo (store): https://docs.langchain.com/oss/python/langchain/long-term-memory
+- Streaming: https://docs.langchain.com/oss/python/langchain/streaming y observabilidad: https://docs.langchain.com/oss/python/langchain/observability
+- Embeddings (integraciones): https://docs.langchain.com/oss/python/integrations/text_embedding
 - Migracion a v1 (chains y memoria viejas): https://docs.langchain.com/oss/python/migrate/langchain-v1
 - Prompt chaining: https://docs.langchain.com/oss/python/langgraph/workflows-agents
 - LangGraph (grafo de estados): https://docs.langchain.com/oss/python/langgraph/graph-api
