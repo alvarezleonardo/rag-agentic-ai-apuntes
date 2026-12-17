@@ -71,16 +71,16 @@ MODEL=fake .venv/bin/python 01-develop-genai-apps-get-started/ejemplos/03_lcel_c
 - [Apuntes](01-develop-genai-apps-get-started/notas.md): vision general, L1 IA generativa, L1b foundation models y
   tuning vs contexto, L1c NLP, panorama de herramientas, L2 aprendizaje en contexto, L3 intro a LangChain, L4 prompting
   avanzado (CoT, self-consistency), L5 LCEL, lab de practica del M1, recetas de prompting, recapitulacion de LangChain con casos de uso reales y conceptos basicos
-  (modelos, mensajes, selectores de ejemplos y output parsers) y cadenas, memoria y agentes del M2.
+  (modelos, mensajes, selectores de ejemplos y output parsers), cadenas, memoria y agentes del M2, y el lab integrador del M2 (documentos, busqueda, temperatura, memoria resumida y ReAct textual).
 - [Labs](01-develop-genai-apps-get-started/labs/m1-prompt-templates/README.md): notebook propio de practica del M1
   (`MODEL=fake` corre sin red).
-- [Ejemplos](01-develop-genai-apps-get-started/ejemplos/README.md): 18 ejemplos (prompt templates,
-  few-shot, LCEL, JSON, agente con tools, Flask, clasificacion, tuning vs contexto, NLP clasico vs LLM, componentes de un prompt, Q&A con RAG minimo, CoT y self-consistency, LCEL y LangGraph, aplicaciones de LangChain, resumen map-reduce, mensajes, selectores de ejemplos y parsers, cadenas con salidas intermedias, memoria y agente de datos seguro, y una mini app completa de atencion al cliente que integra plantillas, ramas en paralelo, salida estructurada con reintento, memoria por conversacion, una tool acotada y streaming).
+- [Ejemplos](01-develop-genai-apps-get-started/ejemplos/README.md): 20 ejemplos (prompt templates,
+  few-shot, LCEL, JSON, agente con tools, Flask, clasificacion, tuning vs contexto, NLP clasico vs LLM, componentes de un prompt, Q&A con RAG minimo, CoT y self-consistency, LCEL y LangGraph, aplicaciones de LangChain, resumen map-reduce, mensajes, selectores de ejemplos y parsers, cadenas con salidas intermedias, memoria y agente de datos seguro, una mini app completa de atencion al cliente que integra plantillas, ramas en paralelo, salida estructurada con reintento, memoria por conversacion, una tool acotada y streaming, documentos y busqueda de punta a punta (loaders, splitters, embeddings, vector store, MMR, padre-hijo, RAG en LCEL), y temperatura simulada, memoria resumida y un agente ReAct textual a mano).
 
 | Modulo | Lab | Estado |
 |---|---|---|
 | M1 Foundations of GenAI and Prompt Engineering | Master Prompt Engineering and LangChain PromptTemplates | Completo (apuntes y lab de practica) |
-| M2 Introduction to LangChain in GenAI Applications | Build Smarter AI Apps: Empower LLMs with LangChain | En curso |
+| M2 Introduction to LangChain in GenAI Applications | Build Smarter AI Apps: Empower LLMs with LangChain | En curso (apuntes y ejemplos del lab; sin notebook propio) |
 | M3 Build a GenAI Application with LangChain | Choosing the Right Model for Your Application | Pendiente |
 
 ## Detalle de modulos y labs (cursos 06 a 10)
